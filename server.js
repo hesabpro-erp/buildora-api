@@ -309,7 +309,10 @@ async function runBuild(projectId, userId) {
             }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
             json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
           }), Number(process.env.GEN_FILE_DEADLINE_MS || 100000), 'writing ' + item.path);
-          const body = gen.unwrapFile(out.text);
+          let body = gen.unwrapFile(out.text);
+          // belt and braces: a file must never be stored inside a JSON envelope
+          const clean = gen.maybeUnwrapStored(body);
+          if (clean !== body) { body = clean; }
           if (body && body.length > 40) {
             files[item.path] = body;
             written = true;
@@ -400,7 +403,9 @@ async function runChat(projectId, userId, text) {
       });
       parsed = gen.parseJson(out.text);
     }
-    const { files: changed } = gen.validateFiles(parsed.files);
+    const { files: rawChanged } = gen.validateFiles(parsed.files);
+    const changed = {};
+    for (const [p2, c2] of Object.entries(rawChanged)) changed[p2] = gen.maybeUnwrapStored(c2);
     for (const f of Object.keys(changed)) {
       await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
                ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
@@ -521,6 +526,7 @@ function sendGenerated(res, files, rawPath) {
   const safe = gen.safePath(rel);
   if (!safe) return res.status(400).type('text/plain').send('bad path');
   let content = files[safe];
+  if (typeof content === 'string' && content.trim().startsWith('{')) content = gen.maybeUnwrapStored(content);
   if (content == null) {
     // try index.html fallback for extension-less routes
     if (!path.extname(safe)) {
