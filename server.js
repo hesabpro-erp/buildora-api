@@ -245,12 +245,25 @@ async function runChat(projectId, userId, text) {
     const files = rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
     await q(`UPDATE projects SET status='thinking', updated_at=now() WHERE id=$1`, [projectId]);
     await logLine(projectId, 'info', `Edit request: ${String(text).slice(0, 200)}`);
-    const out = await ai.generate({
+    let out = await ai.generate({
       task: 'codegen', system: gen.systemPrompt(p.lang),
       prompt: gen.editPrompt({ brief: p.brief, message: text, lang: p.lang, files }),
       json: true, maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768), temperature: 0.4,
     });
-    const parsed = gen.parseJson(out.text);
+    let parsed;
+    try {
+      parsed = gen.parseJson(out.text);
+    } catch (e1) {
+      await logLine(projectId, 'warn', 'The edit answer was not valid JSON. Retrying once with a stricter instruction.');
+      out = await ai.generate({
+        task: 'codegen', system: gen.systemPrompt(p.lang),
+        prompt: gen.editPrompt({ brief: p.brief, message: text, lang: p.lang, files }) +
+          '\n\nIMPORTANT: your previous answer was invalid JSON (' + String(e1.message).slice(0, 120) + ').' +
+          ' Return valid JSON only: every double quote inside file content must be escaped as \\", every newline as \\n, and the object must close properly.',
+        json: true, maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768), temperature: 0.2,
+      });
+      parsed = gen.parseJson(out.text);
+    }
     const { files: changed } = gen.validateFiles(parsed.files);
     for (const f of Object.keys(changed)) {
       await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
