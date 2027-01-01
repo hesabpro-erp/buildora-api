@@ -404,6 +404,15 @@ async function runBuild(projectId, userId) {
       }
       adminInfo = await sites.ensureAdmin(projectId);
       files['assets/buildora-data.js'] = sites.runtimeSource(projectId, baseUrl(null));
+      // every page gets the runtime, even if the model forgot the script tag
+      for (const p2 of Object.keys(files)) {
+        if (!/\.html$/i.test(p2)) continue;
+        if (files[p2].indexOf('buildora-data.js') > -1) continue;
+        const rel = p2.indexOf('/') > -1 ? '../assets/buildora-data.js' : 'assets/buildora-data.js';
+        const tag = '<script src="' + rel + '"></script>';
+        if (/<\/body>/i.test(files[p2])) files[p2] = files[p2].replace(/<\/body>/i, tag + '\n</body>');
+        else files[p2] += '\n' + tag;
+      }
       await logLine(projectId, 'ok', 'Live data API wired: tables ' + (tables.join(', ') || 'none detected') + '. Admin login ready.');
     } catch (e) {
       await logLine(projectId, 'warn', 'Data runtime could not be wired: ' + String(e.message || e).slice(0, 140));
