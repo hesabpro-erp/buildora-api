@@ -385,15 +385,15 @@ async function runBuild(projectId, userId) {
       await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'no_index_html']);
       return;
     }
+    if (photos.length) {
+      files['assets/credits.md'] = '# Photo credits\n\nEvery photo in this project is free to reuse under the licence shown.\n\n' +
+        photos.map((ph) => `- \`${ph.path}\` — "${ph.credit.title}" by ${ph.credit.creator}, ${ph.credit.license} (${ph.credit.source})${ph.credit.landing ? ' — ' + ph.credit.landing : ''}`).join('\n') + '\n';
+    }
     for (const f of Object.keys(files)) {
       await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
                ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
         [projectId, f, files[f]]);
       await new Promise((r) => setImmediate(r));
-    }
-    if (photos.length) {
-      files['assets/credits.md'] = '# Photo credits\n\nEvery photo in this project is free to reuse under the licence shown.\n\n' +
-        photos.map((ph) => `- \`${ph.path}\` — "${ph.credit.title}" by ${ph.credit.creator}, ${ph.credit.license} (${ph.credit.source})${ph.credit.landing ? ' — ' + ph.credit.landing : ''}`).join('\n') + '\n';
     }
     await logLine(projectId, 'ok', `Wrote ${Object.keys(files).length} files: ${Object.keys(files).join(', ')}`);
     if (rejected.length) await logLine(projectId, 'warn', `Rejected ${rejected.length} file(s): ${rejected.map(r => `${r.path} (${r.reason})`).join(', ')}`);
