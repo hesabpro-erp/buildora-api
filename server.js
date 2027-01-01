@@ -230,6 +230,18 @@ app.post('/api/projects/:id/suggest', auth, async (req, res) => {
 /* ---------------- build job ---------------- */
 const running = new Set();
 
+/* A provider call that never comes back must not stall a build forever:
+   every file gets a hard deadline, then the attempt fails and retries. */
+function withDeadline(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} passed its ${Math.round(ms / 1000)}s deadline`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function logLine(projectId, level, text) {
   const line = { t: nowIso(), level, text };
   await q(`UPDATE projects SET build_log = build_log || $2::jsonb, updated_at = now() WHERE id = $1`,
@@ -289,14 +301,14 @@ async function runBuild(projectId, userId) {
       let lastErr = null;
       for (let attempt = 0; attempt < 2 && !written; attempt++) {
         try {
-          const out = await ai.generate({
+          const out = await withDeadline(ai.generate({
             task: 'codegen', system: gen.systemPrompt(p.lang),
             prompt: gen.filePrompt({
               brief: p.brief, name: p.name, lang: p.lang, path: item.path,
               purpose: item.purpose, allPaths, project: { type: p.type }, design, schema,
             }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
             json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
-          });
+          }), Number(process.env.GEN_FILE_DEADLINE_MS || 100000), 'writing ' + item.path);
           const body = gen.unwrapFile(out.text);
           if (body && body.length > 40) {
             files[item.path] = body;
