@@ -6,6 +6,7 @@ const path = require('path');
 const { q, init, kind } = require('./lib/db');
 const ai = require('./lib/ai');
 const gen = require('./lib/gen');
+const imagesLib = require('./lib/images');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -274,6 +275,41 @@ async function runBuild(projectId, userId) {
     const questions = Array.isArray(planObj.questions) ? planObj.questions.slice(0, 3) : [];
     const ideas = Array.isArray(planObj.ideas) ? planObj.ideas.slice(0, 4) : [];
     await logLine(projectId, 'ok', `Plan: ${manifest.map(m => m.path).join(', ')} (${planOut.provider}:${planOut.model})`);
+    // real, reusable photography: fetched now, stored with the project, credited
+    let photos = [];
+    try {
+      const wants = Array.isArray(planObj.images) ? planObj.images.filter(w => w && w.query).slice(0, 6) : [];
+      if (wants.length) {
+        await logLine(projectId, 'info', 'Finding real photos for: ' + wants.map(w => w.query).join(' · '));
+        const got = await Promise.all(wants.map(async (w, i) => {
+          const list = await imagesLib.search(w.query, 2);
+          for (const cand of list) {
+            try {
+              const d = await imagesLib.download(cand.url, 900 * 1024);
+              const slug = String(w.name || w.query).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || ('photo-' + (i + 1));
+              return {
+                path: 'assets/img/' + slug + '.' + d.ext, mime: d.mime, bytes: d.bytes,
+                use: w.use || '', label: w.name || w.query,
+                credit: { title: cand.title, creator: cand.creator, license: cand.license,
+                          licenseUrl: cand.licenseUrl, landing: cand.landing, source: cand.source },
+              };
+            } catch (e) { continue; }
+          }
+          return null;
+        }));
+        photos = got.filter(Boolean);
+        for (const ph of photos) {
+          await q(`INSERT INTO assets (project_id, path, mime, bytes, credit) VALUES ($1,$2,$3,$4,$5)
+                   ON CONFLICT (project_id, path) DO UPDATE SET bytes=EXCLUDED.bytes, mime=EXCLUDED.mime, credit=EXCLUDED.credit`,
+            [projectId, ph.path, ph.mime, ph.bytes, JSON.stringify(ph.credit)]);
+          await logLine(projectId, 'ok', `Photo ${ph.path} — ${ph.credit.title} by ${ph.credit.creator} (${ph.credit.license}, ${ph.credit.source}).`);
+        }
+        if (!photos.length) await logLine(projectId, 'warn', 'No reusable photo came back, so the pages use designed graphics instead.');
+      }
+    } catch (e) {
+      await logLine(projectId, 'warn', 'Photo search failed: ' + String(e.message || e).slice(0, 140));
+    }
+
     if (design && design.palette) {
       await logLine(projectId, 'info', 'Design: ' + (design.direction || 'custom') + ' · ' +
         Object.entries(design.palette).map(([k, v]) => `${k} ${v}`).join(' · '));
@@ -305,7 +341,7 @@ async function runBuild(projectId, userId) {
             task: 'codegen', system: gen.systemPrompt(p.lang),
             prompt: gen.filePrompt({
               brief: p.brief, name: p.name, lang: p.lang, path: item.path,
-              purpose: item.purpose, allPaths, project: { type: p.type }, design, schema,
+              purpose: item.purpose, allPaths, project: { type: p.type }, design, schema, photos,
             }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
             json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
           }), Number(process.env.GEN_FILE_DEADLINE_MS || 100000), 'writing ' + item.path);
@@ -350,6 +386,10 @@ async function runBuild(projectId, userId) {
                ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
         [projectId, f, files[f]]);
       await new Promise((r) => setImmediate(r));
+    }
+    if (photos.length) {
+      files['assets/credits.md'] = '# Photo credits\n\nEvery photo in this project is free to reuse under the licence shown.\n\n' +
+        photos.map((ph) => `- \`${ph.path}\` — "${ph.credit.title}" by ${ph.credit.creator}, ${ph.credit.license} (${ph.credit.source})${ph.credit.landing ? ' — ' + ph.credit.landing : ''}`).join('\n') + '\n';
     }
     await logLine(projectId, 'ok', `Wrote ${Object.keys(files).length} files: ${Object.keys(files).join(', ')}`);
     if (rejected.length) await logLine(projectId, 'warn', `Rejected ${rejected.length} file(s): ${rejected.map(r => `${r.path} (${r.reason})`).join(', ')}`);
@@ -637,6 +677,16 @@ async function previewStatus(res, projectId) {
 
 app.get('/preview/:id/*', async (req, res, next) => {
   try {
+    // real photos are served as bytes straight from the assets table
+    const rel = decodeURIComponent(String(req.params[0] || '').replace(/^\/+/, ''));
+    if (rel) {
+      const a = await q('SELECT mime, bytes FROM assets WHERE project_id=$1 AND path=$2', [req.params.id, rel]);
+      if (a.rows.length) {
+        res.setHeader('Content-Type', a.rows[0].mime);
+        res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+        return res.send(a.rows[0].bytes);
+      }
+    }
     const files = await previewFiles(req.params.id);
     if (!Object.keys(files).length) return await previewStatus(res, req.params.id);
     sendGenerated(res, files, req.params[0]);
