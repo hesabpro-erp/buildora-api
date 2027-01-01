@@ -16,7 +16,7 @@ const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://buildora-ai.surge.sh,ht
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && (ORIGINS.includes(origin) || ORIGINS.includes('*'))) {
+  if (origin && (ORIGINS.includes('*') || ORIGINS.includes(origin) || ORIGINS.length === 0)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Headers', 'content-type, authorization, x-buildora-token');
@@ -29,7 +29,14 @@ app.use((req, res, next) => {
 
 const id = (p) => `${p}_${crypto.randomBytes(8).toString('hex')}`;
 const nowIso = () => new Date().toISOString();
-const baseUrl = () => (process.env.PUBLIC_BASE_URL || 'https://buildora-api.onrender.com').replace(/\/$/, '');
+const baseUrl = (req) => {
+  if (req) {
+    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = (req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    if (host) return `${proto}://${host}`;
+  }
+  return (process.env.PUBLIC_BASE_URL || 'https://buildora-api.onrender.com').replace(/\/$/, '');
+};
 
 function slugify(s) {
   return String(s || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project';
@@ -78,18 +85,18 @@ async function projectRow(userId, projectId) {
   return rows[0] || null;
 }
 
-function projectOut(p) {
+function projectOut(p, req) {
   return {
     id: p.id, name: p.name, slug: p.slug, type: p.type, lang: p.lang, brief: p.brief,
     status: p.status, log: p.build_log || [], error: p.error, provider: p.provider, model: p.model,
     creditsUsed: p.credits_used, createdAt: p.created_at, updatedAt: p.updated_at,
-    previewUrl: `${baseUrl()}/preview/${p.id}/`,
+    previewUrl: `${baseUrl(req)}/preview/${p.id}/`,
   };
 }
 
 app.get('/api/projects', auth, async (req, res) => {
   const { rows } = await q('SELECT * FROM projects WHERE user_id = $1 ORDER BY created_at DESC', [req.userId]);
-  res.json({ projects: rows.map(projectOut) });
+  res.json({ projects: rows.map((p) => projectOut(p, req)) });
 });
 
 app.post('/api/projects', auth, async (req, res) => {
@@ -105,7 +112,7 @@ app.post('/api/projects', auth, async (req, res) => {
     );
     await q('INSERT INTO messages (project_id, role, content) VALUES ($1,$2,$3)', [pid, 'user', String(brief).slice(0, 8000)]);
     const p = await projectRow(req.userId, pid);
-    res.status(201).json({ project: projectOut(p) });
+    res.status(201).json({ project: projectOut(p, req) });
   } catch (e) { res.status(500).json({ error: 'create_failed', detail: String(e.message || e) }); }
 });
 
@@ -119,7 +126,7 @@ app.get('/api/projects/:id', auth, async (req, res) => {
     q('SELECT id, env, status, url, created_at FROM deployments WHERE project_id = $1 ORDER BY created_at DESC', [p.id]),
   ]);
   res.json({
-    project: projectOut(p),
+    project: projectOut(p, req),
     files: files.rows.reduce((acc, r) => { acc[r.path] = r.content; return acc; }, {}),
     messages: msgs.rows,
     versions: vers.rows,
@@ -323,7 +330,7 @@ app.post('/api/projects/:id/deploy', auth, async (req, res) => {
     `Published at /s/${slug}/`,
     `Deployment ready`,
   ];
-  const url = `${baseUrl()}/s/${slug}/`;
+  const url = `${baseUrl(req)}/s/${slug}/`;
   await q(`INSERT INTO deployments (id, project_id, env, status, url, log, files) VALUES ($1,$2,'production','ready',$3,$4,$5)`,
     [depId, p.id, url, JSON.stringify(log), JSON.stringify(files)]);
   res.json({ deployment: { id: depId, status: 'ready', url, log, createdAt: nowIso() } });
