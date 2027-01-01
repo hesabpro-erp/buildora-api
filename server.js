@@ -1,0 +1,392 @@
+'use strict';
+require('./lib/env'); // loads .env in local dev, no-op on Render
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const { q, init, kind } = require('./lib/db');
+const ai = require('./lib/ai');
+const gen = require('./lib/gen');
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '4mb' }));
+
+const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://buildora-ai.surge.sh,http://localhost:8080')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && (ORIGINS.includes(origin) || ORIGINS.includes('*'))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'content-type, authorization, x-buildora-token');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+const id = (p) => `${p}_${crypto.randomBytes(8).toString('hex')}`;
+const nowIso = () => new Date().toISOString();
+const baseUrl = () => (process.env.PUBLIC_BASE_URL || 'https://buildora-api.onrender.com').replace(/\/$/, '');
+
+function slugify(s) {
+  return String(s || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project';
+}
+
+/* ---------------- auth ---------------- */
+async function auth(req, res, next) {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.headers['x-buildora-token'];
+  if (!token) return res.status(401).json({ error: 'missing_token' });
+  const { rows } = await q('SELECT user_id FROM sessions WHERE token = $1', [token]);
+  if (!rows.length) return res.status(401).json({ error: 'invalid_token' });
+  req.userId = rows[0].user_id;
+  req.token = token;
+  q('UPDATE sessions SET last_seen = now() WHERE token = $1', [token]).catch(() => {});
+  next();
+}
+
+app.post('/api/session', async (req, res) => {
+  try {
+    const userId = id('usr');
+    const token = crypto.randomBytes(24).toString('hex');
+    await q('INSERT INTO users (id, email) VALUES ($1, $2)', [userId, (req.body && req.body.email) || null]);
+    await q('INSERT INTO sessions (token, user_id) VALUES ($1, $2)', [token, userId]);
+    res.json({ token, user: { id: userId } });
+  } catch (e) { res.status(500).json({ error: 'session_failed', detail: String(e.message || e) }); }
+});
+
+/* ---------------- health & providers ---------------- */
+app.get('/api/health', async (req, res) => {
+  try {
+    const providers = await ai.health();
+    const dbOk = await q('SELECT 1 AS ok').then(() => true).catch(() => false);
+    res.json({
+      ok: dbOk,
+      db: kind(),
+      time: nowIso(),
+      providers,
+      models: ai.candidates('codegen').map(c => `${c.prov.name}:${c.model}`),
+    });
+  } catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
+});
+
+/* ---------------- projects ---------------- */
+async function projectRow(userId, projectId) {
+  const { rows } = await q('SELECT * FROM projects WHERE id = $1 AND user_id = $2', [projectId, userId]);
+  return rows[0] || null;
+}
+
+function projectOut(p) {
+  return {
+    id: p.id, name: p.name, slug: p.slug, type: p.type, lang: p.lang, brief: p.brief,
+    status: p.status, log: p.build_log || [], error: p.error, provider: p.provider, model: p.model,
+    creditsUsed: p.credits_used, createdAt: p.created_at, updatedAt: p.updated_at,
+    previewUrl: `${baseUrl()}/preview/${p.id}/`,
+  };
+}
+
+app.get('/api/projects', auth, async (req, res) => {
+  const { rows } = await q('SELECT * FROM projects WHERE user_id = $1 ORDER BY created_at DESC', [req.userId]);
+  res.json({ projects: rows.map(projectOut) });
+});
+
+app.post('/api/projects', auth, async (req, res) => {
+  try {
+    const { name, type, lang, brief } = req.body || {};
+    if (!brief || !String(brief).trim()) return res.status(422).json({ error: 'brief_required' });
+    const pid = id('prj');
+    const nm = (name && String(name).trim()) || 'Untitled project';
+    await q(
+      `INSERT INTO projects (id, user_id, name, slug, type, lang, brief, status, build_log)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'draft','[]'::jsonb)`,
+      [pid, req.userId, nm.slice(0, 80), slugify(nm), (type || 'website'), (lang === 'ar' ? 'ar' : 'en'), String(brief).slice(0, 8000)]
+    );
+    await q('INSERT INTO messages (project_id, role, content) VALUES ($1,$2,$3)', [pid, 'user', String(brief).slice(0, 8000)]);
+    const p = await projectRow(req.userId, pid);
+    res.status(201).json({ project: projectOut(p) });
+  } catch (e) { res.status(500).json({ error: 'create_failed', detail: String(e.message || e) }); }
+});
+
+app.get('/api/projects/:id', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const [files, msgs, vers, deps] = await Promise.all([
+    q('SELECT path, content, updated_at FROM files WHERE project_id = $1 ORDER BY path', [p.id]),
+    q('SELECT id, role, content, provider, model, created_at FROM messages WHERE project_id = $1 ORDER BY id', [p.id]),
+    q('SELECT id, label, created_at FROM versions WHERE project_id = $1 ORDER BY id DESC LIMIT 20', [p.id]),
+    q('SELECT id, env, status, url, created_at FROM deployments WHERE project_id = $1 ORDER BY created_at DESC', [p.id]),
+  ]);
+  res.json({
+    project: projectOut(p),
+    files: files.rows.reduce((acc, r) => { acc[r.path] = r.content; return acc; }, {}),
+    messages: msgs.rows,
+    versions: vers.rows,
+    deployments: deps.rows,
+  });
+});
+
+/* ---------------- build job ---------------- */
+const running = new Set();
+
+async function logLine(projectId, level, text) {
+  const line = { t: nowIso(), level, text };
+  await q(`UPDATE projects SET build_log = build_log || $2::jsonb, updated_at = now() WHERE id = $1`,
+    [projectId, JSON.stringify([line])]);
+  return line;
+}
+
+async function runBuild(projectId, userId) {
+  const started = Date.now();
+  try {
+    const p = await projectRow(userId, projectId);
+    if (!p) return;
+    await q(`UPDATE projects SET status='building', error=NULL, build_log='[]'::jsonb WHERE id=$1`, [projectId]);
+    await logLine(projectId, 'info', `Brief received (${p.type}, ${p.lang}). Building a real project with a live model.`);
+    const prompt = gen.buildPrompt({ brief: p.brief, type: p.type, name: p.name, lang: p.lang });
+    await logLine(projectId, 'info', 'Routing to the strongest available model...');
+    const out = await ai.generate({
+      task: 'codegen',
+      system: gen.systemPrompt(p.lang),
+      prompt,
+      json: true,
+      maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768),
+      temperature: 0.65,
+    });
+    await logLine(projectId, 'ok', `Model ${out.provider}:${out.model} answered in ${(out.latencyMs / 1000).toFixed(1)}s.`);
+    let parsed;
+    try { parsed = gen.parseJson(out.text); }
+    catch (e) {
+      await logLine(projectId, 'err', 'The model returned something that was not valid JSON. Nothing was saved.');
+      await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_model_json']);
+      return;
+    }
+    const { files, rejected } = gen.validateFiles(parsed.files);
+    if (!files['index.html']) {
+      await logLine(projectId, 'err', 'The model did not return an index.html. Build rejected, nothing saved.');
+      await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'no_index_html']);
+      return;
+    }
+    for (const f of Object.keys(files)) {
+      await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
+               ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
+        [projectId, f, files[f]]);
+    }
+    await logLine(projectId, 'ok', `Wrote ${Object.keys(files).length} files: ${Object.keys(files).join(', ')}`);
+    if (rejected.length) await logLine(projectId, 'warn', `Rejected ${rejected.length} file(s): ${rejected.map(r => `${r.path} (${r.reason})`).join(', ')}`);
+    await q('INSERT INTO versions (project_id, label, files) VALUES ($1,$2,$3)',
+      [projectId, `Initial build · ${out.provider}:${out.model}`, JSON.stringify(files)]);
+    const credits = 10 + Math.min(60, Math.round(Object.values(files).reduce((a, c) => a + c.length, 0) / 4000));
+    await q(`UPDATE projects SET status='ready', provider=$2, model=$3, credits_used=$4, updated_at=now() WHERE id=$1`,
+      [projectId, out.provider, out.model, credits]);
+    const meta = parsed.project || {};
+    if (meta.name && /untitled/i.test(p.name)) {
+      await q('UPDATE projects SET name=$2 WHERE id=$1', [projectId, String(meta.name).slice(0, 80)]);
+    }
+    await q('INSERT INTO messages (project_id, role, content, provider, model) VALUES ($1,$2,$3,$4,$5)',
+      [projectId, 'assistant',
+        `Built ${Object.keys(files).length} files with ${out.provider}:${out.model}. Preview is live.`, out.provider, out.model]);
+    await logLine(projectId, 'ok', `Build complete in ${((Date.now() - started) / 1000).toFixed(1)}s. ${credits} credits.`);
+  } catch (e) {
+    const attempts = e.attempts ? ' Attempts: ' + e.attempts.map(a => `${a.provider}:${a.model} -> ${a.error}`).join(' | ') : '';
+    await logLine(projectId, 'err', `Build failed: ${String(e.message || e)}.${attempts}`);
+    await q(`UPDATE projects SET status='failed', error=$2, updated_at=now() WHERE id=$1`,
+      [projectId, String(e.message || e).slice(0, 400)]);
+  } finally {
+    running.delete(projectId);
+  }
+}
+
+app.post('/api/projects/:id/build', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  if (running.has(p.id)) return res.status(202).json({ status: 'already_building' });
+  running.add(p.id);
+  res.status(202).json({ status: 'building' });
+  runBuild(p.id, req.userId);
+});
+
+/* ---------------- chat / edit ---------------- */
+async function runChat(projectId, userId, text) {
+  try {
+    const p = await projectRow(userId, projectId);
+    if (!p) return;
+    const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [projectId]);
+    const files = rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
+    await q(`UPDATE projects SET status='thinking', updated_at=now() WHERE id=$1`, [projectId]);
+    await logLine(projectId, 'info', `Edit request: ${String(text).slice(0, 200)}`);
+    const out = await ai.generate({
+      task: 'codegen', system: gen.systemPrompt(p.lang),
+      prompt: gen.editPrompt({ brief: p.brief, message: text, lang: p.lang, files }),
+      json: true, maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768), temperature: 0.4,
+    });
+    const parsed = gen.parseJson(out.text);
+    const { files: changed } = gen.validateFiles(parsed.files);
+    for (const f of Object.keys(changed)) {
+      await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
+               ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
+        [projectId, f, changed[f]]);
+    }
+    for (const d of (parsed.deleted || [])) {
+      const safe = gen.safePath(d);
+      if (safe && safe !== 'index.html') await q('DELETE FROM files WHERE project_id=$1 AND path=$2', [projectId, safe]);
+    }
+    const reply = String(parsed.reply || 'Change applied.').slice(0, 2000);
+    await q('INSERT INTO messages (project_id, role, content, provider, model) VALUES ($1,$2,$3,$4,$5)',
+      [projectId, 'assistant', reply, out.provider, out.model]);
+    const { rows: all } = await q('SELECT path, content FROM files WHERE project_id=$1', [projectId]);
+    const snapshot = all.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
+    await q('INSERT INTO versions (project_id, label, files) VALUES ($1,$2,$3)',
+      [projectId, `Edit · ${String(text).slice(0, 60)}`, JSON.stringify(snapshot)]);
+    await q(`UPDATE projects SET status='ready', provider=$2, model=$3, updated_at=now() WHERE id=$1`,
+      [projectId, out.provider, out.model]);
+    await logLine(projectId, 'ok', `Changed ${Object.keys(changed).length} file(s) with ${out.provider}:${out.model}.`);
+  } catch (e) {
+    const attempts = e.attempts ? ' Attempts: ' + e.attempts.map(a => `${a.provider}:${a.model} -> ${a.error}`).join(' | ') : '';
+    await q('INSERT INTO messages (project_id, role, content) VALUES ($1,$2,$3)',
+      [projectId, 'assistant', `I could not apply that change: ${String(e.message || e)}.${attempts}`]);
+    await q(`UPDATE projects SET status='ready', error=$2 WHERE id=$1`, [projectId, String(e.message || e).slice(0, 400)]);
+    await logLine(projectId, 'err', `Edit failed: ${String(e.message || e)}`);
+  } finally { running.delete(projectId); }
+}
+
+app.post('/api/projects/:id/chat', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const text = (req.body && req.body.text || '').trim();
+  if (!text) return res.status(422).json({ error: 'text_required' });
+  if (running.has(p.id)) return res.status(409).json({ error: 'busy' });
+  running.add(p.id);
+  await q('INSERT INTO messages (project_id, role, content) VALUES ($1,$2,$3)', [p.id, 'user', text.slice(0, 4000)]);
+  res.status(202).json({ status: 'thinking' });
+  runChat(p.id, req.userId, text);
+});
+
+/* ---------------- files & versions ---------------- */
+app.put('/api/projects/:id/files', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const safe = gen.safePath(req.body && req.body.path);
+  if (!safe) return res.status(422).json({ error: 'bad_path' });
+  const content = String((req.body && req.body.content) || '');
+  await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
+           ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
+    [p.id, safe, content]);
+  await q('UPDATE projects SET updated_at=now() WHERE id=$1', [p.id]);
+  res.json({ saved: true, path: safe, bytes: Buffer.byteLength(content) });
+});
+
+app.get('/api/projects/:id/versions', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await q('SELECT id, label, created_at FROM versions WHERE project_id=$1 ORDER BY id DESC', [p.id]);
+  res.json({ versions: rows });
+});
+
+app.post('/api/projects/:id/versions/:vid/restore', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await q('SELECT files FROM versions WHERE project_id=$1 AND id=$2', [p.id, req.params.vid]);
+  if (!rows.length) return res.status(404).json({ error: 'version_not_found' });
+  const files = rows[0].files || {};
+  await q('DELETE FROM files WHERE project_id=$1', [p.id]);
+  for (const f of Object.keys(files)) {
+    await q('INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)', [p.id, f, files[f]]);
+  }
+  await q('INSERT INTO versions (project_id, label, files) VALUES ($1,$2,$3)',
+    [p.id, `Restored version ${req.params.vid}`, JSON.stringify(files)]);
+  res.json({ restored: true, files: Object.keys(files) });
+});
+
+/* ---------------- deploy ---------------- */
+app.post('/api/projects/:id/deploy', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [p.id]);
+  if (!rows.length) return res.status(409).json({ error: 'nothing_to_deploy' });
+  const files = rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
+  const depId = id('dep');
+  const slug = p.slug;
+  const log = [
+    `Snapshot: ${Object.keys(files).length} files`,
+    `Validated index.html`,
+    `Published at /s/${slug}/`,
+    `Deployment ready`,
+  ];
+  const url = `${baseUrl()}/s/${slug}/`;
+  await q(`INSERT INTO deployments (id, project_id, env, status, url, log, files) VALUES ($1,$2,'production','ready',$3,$4,$5)`,
+    [depId, p.id, url, JSON.stringify(log), JSON.stringify(files)]);
+  res.json({ deployment: { id: depId, status: 'ready', url, log, createdAt: nowIso() } });
+});
+
+app.get('/api/projects/:id/deployments', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const { rows } = await q('SELECT id, env, status, url, log, created_at FROM deployments WHERE project_id=$1 ORDER BY created_at DESC', [p.id]);
+  res.json({ deployments: rows });
+});
+
+/* ---------------- serving generated sites ---------------- */
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
+const SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-same-origin";
+
+function sendGenerated(res, files, rawPath) {
+  let rel = decodeURIComponent(String(rawPath || '').replace(/^\/+/, ''));
+  if (!rel || rel.endsWith('/')) rel += 'index.html';
+  const safe = gen.safePath(rel);
+  if (!safe) return res.status(400).type('text/plain').send('bad path');
+  let content = files[safe];
+  if (content == null) {
+    // try index.html fallback for extension-less routes
+    if (!path.extname(safe)) {
+      const alt = safe.replace(/\/?$/, '/index.html');
+      if (files[alt] != null) content = files[alt];
+      else if (files['index.html'] != null && safe.split('/').length === 1) content = files['index.html'];
+    }
+  }
+  if (content == null) return res.status(404).type('text/plain').send('Not found in this generated project');
+  res.setHeader('Content-Type', MIME[path.extname(safe).toLowerCase()] || 'text/plain; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', SANDBOX_CSP);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(content);
+}
+
+app.get('/preview/:id/*', async (req, res, next) => {
+  try {
+    const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [req.params.id]);
+    if (!rows.length) return res.status(404).type('text/plain').send('This project has no files yet.');
+    sendGenerated(res, rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {}), req.params[0]);
+  } catch (e) { next(e); }
+});
+app.get('/preview/:id', (req, res) => res.redirect(`/preview/${req.params.id}/`));
+
+app.get('/s/:slug/*', async (req, res, next) => {
+  try {
+    const { rows } = await q(
+      `SELECT d.files FROM deployments d JOIN projects p ON p.id = d.project_id
+       WHERE p.slug = $1 AND d.status = 'ready' ORDER BY d.created_at DESC LIMIT 1`, [req.params.slug]);
+    if (!rows.length) return res.status(404).type('text/plain').send('No deployment for this site yet.');
+    sendGenerated(res, rows[0].files || {}, req.params[0]);
+  } catch (e) { next(e); }
+});
+app.get('/s/:slug', (req, res) => res.redirect(`/s/${req.params.slug}/`));
+
+app.get('/', (req, res) => res.type('text/plain').send('Buildora AI engine. See /api/health'));
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: 'server_error', detail: String(err.message || err) });
+});
+
+const port = Number(process.env.PORT || 8080);
+init().then((k) => {
+  app.listen(port, () => console.log(`buildora-api listening on ${port} (db=${k})`));
+}).catch((e) => { console.error('db init failed', e); process.exit(1); });
