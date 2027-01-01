@@ -114,7 +114,8 @@ window.Live = (function () {
         '<div class="prev-stage" style="flex:1;min-height:200px"><iframe class="prev-frame" data-frame title="' + T('Preview', 'معاينة') + '" style="width:100%;height:100%;border:0;background:#fff"></iframe></div>' +
       '</div></div>';
 
-    var out = AppShell.render({ active: '/app/projects', flush: true, title: p.name, crumb: T('Builder', 'البناء'), content: '<div class="ws">' + bar + body + '</div>' });
+    var html = AppShell.render({ active: '/app/projects', flush: true, title: p.name, crumb: T('Builder', 'البناء'), content: '<div class="ws">' + bar + body + '</div>' });
+    var out = { html: html, title: p.name + ' — ' + T('Builder', 'البناء') };
     out.mount = function (root) {
       AppShell.mount(root);
       var chatEl = root.querySelector('[data-chat]'), logEl = root.querySelector('[data-log]');
