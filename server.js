@@ -7,6 +7,7 @@ const { q, init, kind } = require('./lib/db');
 const ai = require('./lib/ai');
 const gen = require('./lib/gen');
 const imagesLib = require('./lib/images');
+const sites = require('./lib/sites');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -131,6 +132,8 @@ function projectOut(p, req) {
     status: p.status, log: p.build_log || [], error: p.error, provider: p.provider, model: p.model,
     creditsUsed: p.credits_used, createdAt: p.created_at, updatedAt: p.updated_at,
     suggestions: Array.isArray(p.suggestions) ? p.suggestions : [],
+    schemaTables: Array.isArray(p.schema_tables) ? p.schema_tables : [],
+    dataApi: `${baseUrl(req)}/api/sites/${p.id}`,
     previewUrl: `${baseUrl(req)}/preview/${p.id}/`,
   };
 }
@@ -167,6 +170,11 @@ app.post('/api/projects', auth, async (req, res) => {
 app.get('/api/projects/:id', auth, async (req, res) => {
   const p = await projectRow(req.userId, req.params.id);
   if (!p) return res.status(404).json({ error: 'not_found' });
+  let siteAdmin = null;
+  try {
+    const a = await sites.ensureAdmin(p.id);
+    siteAdmin = { password: a.password, loginUrl: `${baseUrl(req)}/preview/${p.id}/admin/`, api: `${baseUrl(req)}/api/sites/${p.id}` };
+  } catch (e) { /* older projects without an admin row */ }
   const [files, msgs, vers, deps] = await Promise.all([
     q('SELECT path, content, updated_at FROM files WHERE project_id = $1 ORDER BY path', [p.id]),
     q('SELECT id, role, content, provider, model, created_at FROM messages WHERE project_id = $1 ORDER BY id', [p.id]),
@@ -174,7 +182,7 @@ app.get('/api/projects/:id', auth, async (req, res) => {
     q('SELECT id, env, status, url, created_at FROM deployments WHERE project_id = $1 ORDER BY created_at DESC', [p.id]),
   ]);
   res.json({
-    project: projectOut(p, req),
+    project: Object.assign(projectOut(p, req), siteAdmin ? { siteAdmin } : {}),
     files: files.rows.reduce((acc, r) => { acc[r.path] = r.content; return acc; }, {}),
     messages: msgs.rows,
     versions: vers.rows,
@@ -384,6 +392,18 @@ async function runBuild(projectId, userId) {
       await logLine(projectId, 'err', 'The model did not return an index.html. Build rejected, nothing saved.');
       await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'no_index_html']);
       return;
+    }
+    // every project gets the live data runtime, its schema tables and an admin login
+    let adminInfo = null;
+    try {
+      const schemaSql = files['db/schema.sql'] || '';
+      const tables = sites.tablesFromSql(schemaSql);
+      if (tables.length) await q('UPDATE projects SET schema_tables=$2::jsonb WHERE id=$1', [projectId, JSON.stringify(tables)]);
+      adminInfo = await sites.ensureAdmin(projectId);
+      files['assets/buildora-data.js'] = sites.runtimeSource(projectId, baseUrl(null));
+      await logLine(projectId, 'ok', 'Live data API wired: tables ' + (tables.join(', ') || 'none detected') + '. Admin login ready.');
+    } catch (e) {
+      await logLine(projectId, 'warn', 'Data runtime could not be wired: ' + String(e.message || e).slice(0, 140));
     }
     if (photos.length) {
       files['assets/credits.md'] = '# Photo credits\n\nEvery photo in this project is free to reuse under the licence shown.\n\n' +
@@ -595,6 +615,84 @@ async function previewFiles(projectId) {
   if (rows.length) cachePreview(projectId, files);
   return files;
 }
+
+/* ---------------- data API for generated sites ----------------
+   A generated page posts here and a real row lands in Postgres, scoped to its
+   project. Public writes are limited to tables that look like incoming data
+   (orders, contacts, bookings...). Reads and edits need the project's admin
+   token, which the generated admin panel gets by logging in with the project's
+   admin password. */
+async function projectTables(projectId) {
+  const { rows } = await q('SELECT schema_tables FROM projects WHERE id=$1', [projectId]);
+  const list = rows.length && Array.isArray(rows[0].schema_tables) ? rows[0].schema_tables : [];
+  return list.map((t) => String(t).toLowerCase());
+}
+
+function siteAdminAuth(req, res, next) {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!token) return res.status(401).json({ error: 'admin_token_required' });
+  q('SELECT project_id FROM site_admins WHERE project_id=$1 AND token=$2', [req.params.pid, token])
+    .then(({ rows }) => { if (!rows.length) return res.status(401).json({ error: 'invalid_admin_token' }); next(); })
+    .catch((e) => res.status(500).json({ error: 'auth_failed', detail: String(e.message || e) }));
+}
+
+app.post('/api/sites/:pid/admin/login', async (req, res) => {
+  try {
+    const { rows } = await q('SELECT password_hash, token FROM site_admins WHERE project_id=$1', [req.params.pid]);
+    if (!rows.length) return res.status(404).json({ error: 'no_admin_for_project' });
+    const given = sites.hash((req.body && req.body.password) || '');
+    if (given !== rows[0].password_hash) return res.status(401).json({ error: 'wrong_password' });
+    res.json({ ok: true, token: rows[0].token });
+  } catch (e) { res.status(500).json({ error: 'login_failed', detail: String(e.message || e) }); }
+});
+
+app.get('/api/sites/:pid/:table', siteAdminAuth, async (req, res) => {
+  const table = sites.safeTable(req.params.table);
+  if (!table) return res.status(422).json({ error: 'bad_table' });
+  const { rows } = await q('SELECT id, data, status, created_at FROM records WHERE project_id=$1 AND table_name=$2 ORDER BY created_at DESC LIMIT 500',
+    [req.params.pid, table]);
+  res.json({ rows: rows.map((r) => Object.assign({ _id: r.id, _status: r.status, _created: r.created_at }, r.data || {})) });
+});
+
+app.post('/api/sites/:pid/:table', async (req, res) => {
+  try {
+    const table = sites.safeTable(req.params.table);
+    if (!table) return res.status(422).json({ error: 'bad_table' });
+    const known = await projectTables(req.params.pid);
+    if (known.length && !known.includes(table)) return res.status(422).json({ error: 'unknown_table', known });
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    if (!sites.PUBLIC_WRITE.test(table)) {
+      // anything that is not incoming data needs the admin token
+      const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const t = await sites.adminToken(req.params.pid);
+      if (!t || token !== t) return res.status(401).json({ error: 'admin_token_required' });
+    }
+    const id = 'rec_' + crypto.randomBytes(8).toString('hex');
+    const status = String(body.status || 'new').slice(0, 40);
+    await q('INSERT INTO records (id, project_id, table_name, data, status) VALUES ($1,$2,$3,$4,$5)',
+      [id, req.params.pid, table, JSON.stringify(body), status]);
+    res.status(201).json({ ok: true, id, table });
+  } catch (e) { res.status(500).json({ error: 'write_failed', detail: String(e.message || e) }); }
+});
+
+app.patch('/api/sites/:pid/:table/:id', siteAdminAuth, async (req, res) => {
+  const table = sites.safeTable(req.params.table);
+  if (!table) return res.status(422).json({ error: 'bad_table' });
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  const { rows } = await q('SELECT data, status FROM records WHERE id=$1 AND project_id=$2 AND table_name=$3', [req.params.id, req.params.pid, table]);
+  if (!rows.length) return res.status(404).json({ error: 'not_found' });
+  const merged = Object.assign({}, rows[0].data || {}, body);
+  const status = body.status ? String(body.status).slice(0, 40) : rows[0].status;
+  await q('UPDATE records SET data=$2, status=$3, updated_at=now() WHERE id=$1', [req.params.id, JSON.stringify(merged), status]);
+  res.json({ ok: true });
+});
+
+app.delete('/api/sites/:pid/:table/:id', siteAdminAuth, async (req, res) => {
+  const table = sites.safeTable(req.params.table);
+  if (!table) return res.status(422).json({ error: 'bad_table' });
+  await q('DELETE FROM records WHERE id=$1 AND project_id=$2 AND table_name=$3', [req.params.id, req.params.pid, table]);
+  res.json({ ok: true });
+});
 
 /* ---------------- serving generated sites ---------------- */
 const MIME = {
