@@ -8,6 +8,7 @@ const ai = require('./lib/ai');
 const gen = require('./lib/gen');
 const imagesLib = require('./lib/images');
 const sites = require('./lib/sites');
+const adminui = require('./lib/adminui');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -414,6 +415,9 @@ async function runBuild(projectId, userId) {
       }
       adminInfo = await sites.ensureAdmin(projectId);
       files['assets/buildora-data.js'] = sites.runtimeSource(projectId, apiBase());
+      // the admin panel is ours, not the model's, so it always talks to the live API
+      files['admin/index.html'] = adminui.adminHtml(p, tables);
+      files['admin/admin.js'] = adminui.adminJs();
       // every page gets the runtime, even if the model forgot the script tag
       for (const p2 of Object.keys(files)) {
         if (!/\.html$/i.test(p2)) continue;
