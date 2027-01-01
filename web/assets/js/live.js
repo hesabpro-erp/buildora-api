@@ -142,6 +142,25 @@ window.Live = (function () {
           return '<div class="msg' + (mine ? ' msg--user' : '') + '"><span class="msg__av">' + (mine ? UI.initials(Store.state.session.name) : 'AI') + '</span>' +
             '<div class="msg__body"><div class="msg__meta">' + (mine ? T('You', 'إنت') : 'Buildora') + '</div><p>' + esc(m.content) + '</p></div></div>';
         }).join('');
+        // one-tap next steps, each one runs through the normal edit path
+        var sug = data.suggestions || [];
+        if (sug.length && data.status === 'ready') {
+          chatEl.insertAdjacentHTML('beforeend',
+            '<div class="msg"><div class="msg__body"><div class="msg__meta">' + T('Next steps for this site', 'خطوات تالية للموقع') + '</div>' +
+            '<div class="row gap-2" style="flex-wrap:wrap">' +
+            sug.map(function (x, i) {
+              return '<button class="btn btn--outline btn--xs" data-suggest="' + i + '">' + esc(x.title) + '</button>';
+            }).join('') + '</div></div></div>');
+          chatEl.querySelectorAll('[data-suggest]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              var item = sug[parseInt(b.getAttribute('data-suggest'), 10)];
+              if (!item) return;
+              ta.value = item.prompt;
+              ta.focus();
+              send();
+            });
+          });
+        }
         chatEl.scrollTop = chatEl.scrollHeight;
       }
       function paintFiles() {
@@ -165,6 +184,7 @@ window.Live = (function () {
       function apply(d) {
         if (d.project) {
           data.status = d.project.status; data.log = d.project.log || [];
+          if (d.project.suggestions) data.suggestions = d.project.suggestions;
           if (d.project.provider) p.provider = d.project.provider;
           if (d.project.model) p.model = d.project.model;
           Store.updateProject(id, { apiStatus: d.project.status, apiLog: data.log, provider: d.project.provider, model: d.project.model, status: d.project.status === 'ready' ? 'ready' : 'draft', error: d.project.error });

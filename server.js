@@ -129,6 +129,7 @@ function projectOut(p, req) {
     id: p.id, name: p.name, slug: p.slug, type: p.type, lang: p.lang, brief: p.brief,
     status: p.status, log: p.build_log || [], error: p.error, provider: p.provider, model: p.model,
     creditsUsed: p.credits_used, createdAt: p.created_at, updatedAt: p.updated_at,
+    suggestions: Array.isArray(p.suggestions) ? p.suggestions : [],
     previewUrl: `${baseUrl(req)}/preview/${p.id}/`,
   };
 }
@@ -178,6 +179,52 @@ app.get('/api/projects/:id', auth, async (req, res) => {
     versions: vers.rows,
     deployments: deps.rows,
   });
+});
+
+/* ---------------- next-step suggestions ---------------- */
+async function generateSuggestions(projectId, userId) {
+  try {
+    const p = await projectRow(userId, projectId);
+    if (!p) return [];
+    const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1 ORDER BY path', [projectId]);
+    if (!rows.length) return [];
+    const tree = rows.map((r) => `- ${r.path} (${r.content.length} bytes)`).join('\n');
+    const home = (rows.find((r) => r.path === 'index.html') || rows[0]).content.slice(0, 2500);
+    const out = await ai.generate({
+      task: 'codegen',
+      system: 'You are a product designer reviewing a finished website. You answer with JSON only.',
+      prompt: [
+        `Project: ${p.name} (${p.type}), language ${p.lang}.`,
+        `Brief:\n"""${String(p.brief || '').slice(0, 1200)}"""`,
+        `Files in the built site:\n${tree}`,
+        `Home page excerpt:\n"""${home}"""`,
+        '',
+        'List 4 next steps that would make THIS site better. Each must be concrete and specific to this business,',
+        'something a one-sentence edit could add: a booking form, a menu section, testimonials, a second language,',
+        'a gallery, an offers banner, a delivery calculator, a newsletter, opening hours, WhatsApp ordering.',
+        'No generic advice like "improve SEO" or "add more content". Write titles in the project language.',
+        'Return JSON only: {"suggestions":[{"title":"short label, 2-4 words","prompt":"the exact edit instruction to send, one sentence, imperative"}]}',
+      ].join('\n'),
+      json: true, maxTokens: 1200, temperature: 0.6,
+    });
+    const parsed = gen.parseJson(out.text);
+    const list = (Array.isArray(parsed.suggestions) ? parsed.suggestions : [])
+      .filter((x) => x && x.title && x.prompt)
+      .slice(0, 5)
+      .map((x) => ({ title: String(x.title).slice(0, 60), prompt: String(x.prompt).slice(0, 300) }));
+    await q('UPDATE projects SET suggestions=$2::jsonb WHERE id=$1', [projectId, JSON.stringify(list)]);
+    return list;
+  } catch (e) {
+    await logLine(projectId, 'warn', 'Could not prepare next-step ideas: ' + String(e.message || e).slice(0, 160)).catch(() => {});
+    return [];
+  }
+}
+
+app.post('/api/projects/:id/suggest', auth, async (req, res) => {
+  const p = await projectRow(req.userId, req.params.id);
+  if (!p) return res.status(404).json({ error: 'not_found' });
+  const list = await generateSuggestions(p.id, req.userId);
+  res.json({ suggestions: list });
 });
 
 /* ---------------- build job ---------------- */
@@ -292,6 +339,8 @@ async function runBuild(projectId, userId) {
       [projectId, 'assistant',
         `Built ${Object.keys(files).length} files with ${out.provider}:${out.model}. Preview is live.`, out.provider, out.model]);
     await logLine(projectId, 'ok', `Build complete in ${((Date.now() - started) / 1000).toFixed(1)}s. ${credits} credits.`);
+    const nextSteps = await generateSuggestions(projectId, userId);
+    if (nextSteps.length) await logLine(projectId, 'ok', 'Next steps ready: ' + nextSteps.map((i) => i.title).join(', '));
   } catch (e) {
     const attempts = e.attempts ? ' Attempts: ' + e.attempts.map(a => `${a.provider}:${a.model} -> ${a.error}`).join(' | ') : '';
     await logLine(projectId, 'err', `Build failed: ${String(e.message || e)}.${attempts}`);
