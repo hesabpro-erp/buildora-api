@@ -80,12 +80,12 @@ window.Live = (function () {
   async function deploy(id) { await ensureToken(); return req('/api/projects/' + id + '/deploy', { method: 'POST' }); }
 
   /* ---- live builder view: replaces the scripted one for live projects ---- */
-  function builderView(params) {
+  function builderView(ctx) {
     var esc = UI.esc, icon = UI.icon;
-    var id = params.id;
+    var id = (ctx && ctx.params && ctx.params.id) || (ctx && ctx.id);
     var p = Store.project(id);
     if (!p) { location.hash = '#/app/projects'; return { html: '<div class="p-6"></div>' }; }
-    if (!p.live) { return window.__builderOriginal(params); }
+    if (!p.live) { return window.__builderOriginal(ctx); }
 
     var tabs = [['build', 'Build', 'البناء', 'wand'], ['code', 'Code', 'الكود', 'code']];
     var bar = '<div class="ws-bar"><a class="icon-btn" href="#/app/projects/' + id + '" title="' + T('Project overview', 'نظرة المشروع') + '">' + icon('arrowLeft') + '</a>' +
@@ -238,7 +238,7 @@ window.Live = (function () {
     }, true);
     // the app may have rendered before this file loaded: re-render builder routes
     if (location.hash.indexOf('/build') > -1) {
-      setTimeout(function () { window.dispatchEvent(new HashChangeEvent('hashchange')); }, 60);
+      setTimeout(function () { if (window.Router && Router.refresh) Router.refresh(); }, 60);
     }
     if (Store.state && Store.state.session) {
       syncProjects().then(function (list) {
