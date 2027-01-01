@@ -1,0 +1,248 @@
+/* Buildora AI — live engine. Drives the builder, the projects list and the preview
+   from the real backend instead of the local rules. Every failure is shown as a
+   failure; nothing here invents a successful build. */
+window.Live = (function () {
+  var BASE = 'https://buildora-api-hubk.onrender.com';
+  var TKEY = 'buildora.live.token';
+  var SKEY = 'buildora.live.synced';
+  function T(en, ar) { return (window.T ? window.T(en, ar) : en); }
+  function token() { try { return localStorage.getItem(TKEY) || ''; } catch (e) { return ''; } }
+  function setToken(t) { try { localStorage.setItem(TKEY, t); } catch (e) {} }
+
+  async function req(path, opts) {
+    opts = opts || {};
+    var headers = { 'content-type': 'application/json' };
+    if (token()) headers.authorization = 'Bearer ' + token();
+    var res = await fetch(BASE + path, {
+      method: opts.method || 'GET',
+      headers: headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined
+    });
+    var data = null;
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) {
+      var msg = (data && (data.error || data.detail)) || ('HTTP ' + res.status);
+      var err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function ensureToken() {
+    if (token()) return token();
+    var d = await req('/api/session', { method: 'POST', body: {} });
+    setToken(d.token);
+    return d.token;
+  }
+
+  function toStore(apiProject, files) {
+    var existing = Store.project(apiProject.id);
+    var patch = {
+      id: apiProject.id, live: true, apiStatus: apiProject.status,
+      name: apiProject.name, type: apiProject.type, lang: apiProject.lang,
+      prompt: apiProject.brief, status: apiProject.status === 'ready' ? 'ready' : (apiProject.status === 'failed' ? 'draft' : 'draft'),
+      previewUrl: BASE + '/preview/' + apiProject.id + '/',
+      provider: apiProject.provider, model: apiProject.model,
+      apiFiles: files || {}, apiLog: apiProject.log || [],
+      error: apiProject.error || null, updatedAt: apiProject.updatedAt
+    };
+    if (existing) { Store.updateProject(apiProject.id, patch); return existing; }
+    var p = Store.createProject({ name: apiProject.name, type: apiProject.type, lang: apiProject.lang, prompt: apiProject.brief, status: patch.status });
+    Store.updateProject(p.id, patch);
+    return Store.project(apiProject.id);
+  }
+
+  async function syncProjects() {
+    await ensureToken();
+    var d = await req('/api/projects');
+    var list = d.projects || [];
+    for (var i = 0; i < list.length; i++) toStore(list[i]);
+    return list;
+  }
+
+  async function fetchProject(id) {
+    await ensureToken();
+    var d = await req('/api/projects/' + id);
+    toStore(d.project, d.files);
+    return d;
+  }
+
+  async function createProject(body) {
+    await ensureToken();
+    var d = await req('/api/projects', { method: 'POST', body: body });
+    toStore(d.project);
+    return d.project;
+  }
+
+  async function build(id) { await ensureToken(); return req('/api/projects/' + id + '/build', { method: 'POST' }); }
+  async function chat(id, text) { await ensureToken(); return req('/api/projects/' + id + '/chat', { method: 'POST', body: { text: text } }); }
+  async function deploy(id) { await ensureToken(); return req('/api/projects/' + id + '/deploy', { method: 'POST' }); }
+
+  /* ---- live builder view: replaces the scripted one for live projects ---- */
+  function builderView(params) {
+    var esc = UI.esc, icon = UI.icon;
+    var id = params.id;
+    var p = Store.project(id);
+    if (!p) { location.hash = '#/app/projects'; return { html: '<div class="p-6"></div>' }; }
+    if (!p.live) { return window.__builderOriginal(params); }
+
+    var tabs = [['build', 'Build', 'البناء', 'wand'], ['code', 'Code', 'الكود', 'code']];
+    var bar = '<div class="ws-bar"><a class="icon-btn" href="#/app/projects/' + id + '" title="' + T('Project overview', 'نظرة المشروع') + '">' + icon('arrowLeft') + '</a>' +
+      '<div style="min-width:0"><div class="ws-bar__name truncate">' + esc(p.name) + '</div><div class="ws-bar__sub">' + T('Live engine', 'المحرك الحقيقي') + ' · ' + esc(p.provider || '—') + (p.model ? ' · ' + esc(p.model) : '') + '</div></div>' +
+      '<div class="ws-tabs">' + tabs.map(function (t) {
+        return '<a class="ws-tab' + (t[0] === 'build' ? ' is-active' : '') + '" href="#/app/projects/' + id + '/' + t[0] + '">' + icon(t[3]) + T(t[1], t[2]) + '</a>';
+      }).join('') + '</div>' +
+      '<div class="row gap-3" style="margin-inline-start:auto"><button class="btn btn--gold btn--xs" data-deploy>' + icon('rocket', 13) + T('Deploy', 'نشر') + '</button></div></div>';
+
+    var body = '<div class="ws-split" style="display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1.2fr);height:calc(100vh - 116px)">' +
+      '<div class="ws-pane" style="display:flex;flex-direction:column;min-height:0;border-inline-end:1px solid var(--border)">' +
+        '<div class="ws-pane" style="flex:1;overflow:auto;padding:14px" data-chat></div>' +
+        '<div style="padding:12px;border-top:1px solid var(--border)">' +
+          '<textarea class="textarea" data-prompt placeholder="' + T('Describe a change in plain language…', 'اوصف تعديل بلغة عادية…') + '"></textarea>' +
+          '<div class="row between mt-3"><span class="tiny faint" data-state></span>' +
+          '<button class="btn btn--gold btn--sm" data-send>' + T('Send', 'ابعت') + icon('send') + '</button></div></div></div>' +
+      '<div class="ws-pane" style="display:flex;flex-direction:column;min-height:0">' +
+        '<div class="row between" style="padding:10px 14px;border-bottom:1px solid var(--border)">' +
+          '<h4 style="font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint)">' + T('Build log', 'سجل البناء') + '</h4>' +
+          '<div class="row gap-2"><span class="tiny faint mono" data-status></span>' +
+          '<a class="btn btn--outline btn--xs" data-open target="_blank" rel="noopener">' + T('Open preview', 'افتح المعاينة') + '</a></div></div>' +
+        '<div class="log" data-log style="flex:1;overflow:auto;padding:8px 14px"></div>' +
+        '<div style="border-top:1px solid var(--border);padding:10px 14px;max-height:38%;overflow:auto">' +
+          '<h4 style="font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin-bottom:8px">' + T('Files', 'الملفات') + '</h4>' +
+          '<div data-files></div><pre class="mono" data-fileview style="display:none;white-space:pre-wrap;font-size:11px;margin-top:8px;max-height:220px;overflow:auto"></pre></div>' +
+        '<div class="prev-stage" style="flex:1;min-height:200px"><iframe class="prev-frame" data-frame title="' + T('Preview', 'معاينة') + '" style="width:100%;height:100%;border:0;background:#fff"></iframe></div>' +
+      '</div></div>';
+
+    var out = AppShell.render({ active: '/app/projects', flush: true, title: p.name, crumb: T('Builder', 'البناء'), content: '<div class="ws">' + bar + body + '</div>' });
+    out.mount = function (root) {
+      AppShell.mount(root);
+      var chatEl = root.querySelector('[data-chat]'), logEl = root.querySelector('[data-log]');
+      var statusEl = root.querySelector('[data-status]'), stateEl = root.querySelector('[data-state]');
+      var frame = root.querySelector('[data-frame]'), filesEl = root.querySelector('[data-files]');
+      var fileView = root.querySelector('[data-fileview]'), openBtn = root.querySelector('[data-open]');
+      var ta = root.querySelector('[data-prompt]'), sendBtn = root.querySelector('[data-send]');
+      var data = { messages: [], files: {}, log: [], status: p.apiStatus || 'draft', previewUrl: p.previewUrl };
+      var timer = null;
+
+      function setPreview() {
+        if (data.previewUrl) { frame.src = data.previewUrl; openBtn.href = data.previewUrl; }
+      }
+      function paintLog() {
+        logEl.innerHTML = (data.log || []).map(function (l) {
+          var cls = l.level === 'ok' ? 'ok' : (l.level === 'err' ? 'err' : (l.level === 'warn' ? 'warn' : 'gen'));
+          return '<div class="log__line"><span class="log__t">' + (l.t || '').slice(11, 19) + '</span><span class="log__tag log__tag--' + cls + '">' + esc(l.level || '') + '</span><span>' + esc(l.text || '') + '</span></div>';
+        }).join('') || '<div class="log__line"><span class="log__t">—</span><span class="log__tag log__tag--dim">idle</span><span>' + T('No build yet.', 'مفيش بناء لسه.') + '</span></div>';
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      function paintChat() {
+        chatEl.innerHTML = data.messages.map(function (m) {
+          var mine = m.role === 'user';
+          return '<div class="msg' + (mine ? ' msg--user' : '') + '"><span class="msg__av">' + (mine ? UI.initials(Store.state.session.name) : 'AI') + '</span>' +
+            '<div class="msg__body"><div class="msg__meta">' + (mine ? T('You', 'إنت') : 'Buildora') + '</div><p>' + esc(m.content) + '</p></div></div>';
+        }).join('');
+        chatEl.scrollTop = chatEl.scrollHeight;
+      }
+      function paintFiles() {
+        var names = Object.keys(data.files || {});
+        filesEl.innerHTML = names.length ? names.map(function (n) {
+          return '<div class="palette-item" data-file="' + esc(n) + '" style="cursor:pointer">' + icon('code', 13) + '<span class="truncate">' + esc(n) + '</span><span class="tiny faint">' + data.files[n].length + '</span></div>';
+        }).join('') : '<p class="tiny muted">' + T('No files yet.', 'مفيش ملفات لسه.') + '</p>';
+        filesEl.querySelectorAll('[data-file]').forEach(function (el) {
+          el.addEventListener('click', function () {
+            fileView.style.display = 'block';
+            fileView.textContent = data.files[el.getAttribute('data-file')];
+          });
+        });
+      }
+      function paintStatus() {
+        statusEl.textContent = data.status;
+        var busy = data.status === 'building' || data.status === 'thinking';
+        sendBtn.disabled = busy; ta.disabled = busy;
+        stateEl.textContent = busy ? T('working…', 'شغال…') : T('ready', 'جاهز');
+      }
+      function apply(d) {
+        if (d.project) {
+          data.status = d.project.status; data.log = d.project.log || [];
+          if (d.project.provider) p.provider = d.project.provider;
+          if (d.project.model) p.model = d.project.model;
+          Store.updateProject(id, { apiStatus: d.project.status, apiLog: data.log, provider: d.project.provider, model: d.project.model, status: d.project.status === 'ready' ? 'ready' : 'draft', error: d.project.error });
+        }
+        if (d.files) data.files = d.files;
+        if (d.messages) data.messages = d.messages;
+        paintLog(); paintChat(); paintFiles(); paintStatus(); setPreview();
+      }
+      function poll() {
+        clearInterval(timer);
+        timer = setInterval(function () {
+          if (!document.body.contains(root)) { clearInterval(timer); return; }
+          fetchProject(id).then(function (d) {
+            apply(d);
+            if (d.project.status !== 'building' && d.project.status !== 'thinking') clearInterval(timer);
+          }).catch(function () {});
+        }, 2500);
+      }
+
+      apply({ project: { status: p.apiStatus, log: p.apiLog || [], provider: p.provider, model: p.model }, files: p.apiFiles || {} });
+      fetchProject(id).then(function (d) { apply(d); if (d.project.status === 'building' || d.project.status === 'thinking') poll(); })
+        .catch(function (e) { logEl.innerHTML = '<div class="log__line"><span class="log__tag log__tag--err">error</span><span>' + esc(e.message) + '</span></div>'; });
+
+      function send() {
+        var text = ta.value.trim();
+        if (!text) return;
+        ta.value = ''; sendBtn.disabled = true;
+        data.messages.push({ role: 'user', content: text }); paintChat();
+        var ready = Object.keys(data.files || {}).length > 0;
+        var call = ready ? chat(id, text) : (function () {
+          return req('/api/projects/' + id + '/chat', { method: 'POST', body: { text: text } }).catch(function () {
+            return req('/api/projects/' + id + '/build', { method: 'POST' });
+          });
+        })();
+        call.then(function () { data.status = ready ? 'thinking' : 'building'; paintStatus(); poll(); })
+          .catch(function (e) { UI.toast(e.message, 'err'); data.messages.push({ role: 'assistant', content: T('That did not go through: ', 'الطلب متمش: ') + e.message }); paintChat(); sendBtn.disabled = false; });
+      }
+      sendBtn.addEventListener('click', send);
+      ta.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+
+      root.querySelector('[data-deploy]').addEventListener('click', function () {
+        var btn = root.querySelector('[data-deploy]');
+        btn.disabled = true; btn.innerHTML = '<span class="spin"></span>' + T('Deploying', 'جاري النشر');
+        deploy(id).then(function (d) {
+          var url = d.deployment.url;
+          Store.addDeployment({ projectId: id, env: 'production', status: 'ready', url: url, createdAt: new Date().toISOString(), duration: 1, commit: (d.deployment.id || '').slice(0, 7), log: d.deployment.log || [] });
+          UI.toast(T('Deployed: ', 'اتنشر: ') + url, 'ok');
+          btn.disabled = false; btn.innerHTML = icon('rocket', 13) + T('Deploy', 'نشر');
+          var line = document.createElement('div');
+          line.className = 'log__line';
+          line.innerHTML = '<span class="log__tag log__tag--ok">deploy</span><span><a href="' + url + '" target="_blank" rel="noopener">' + esc(url) + '</a></span>';
+          logEl.appendChild(line); logEl.scrollTop = logEl.scrollHeight;
+        }).catch(function (e) {
+          UI.toast(T('Deploy failed: ', 'النشر فشل: ') + e.message, 'err');
+          btn.disabled = false; btn.innerHTML = icon('rocket', 13) + T('Deploy', 'نشر');
+        });
+      });
+    };
+    return out;
+  }
+
+  function install() {
+    if (window.Views && window.Views.builder && !window.__builderOriginal) {
+      window.__builderOriginal = window.Views.builder;
+      window.Views.builder = builderView;
+    }
+    // refresh live projects on every workspace visit
+    document.addEventListener('click', function (e) {
+      var a = e.target.closest && e.target.closest('a[href^="#/app"]');
+      if (a) syncProjects().catch(function () {});
+    }, true);
+    if (Store.state && Store.state.session) {
+      syncProjects().then(function (list) {
+        if (list.length) UI.toast(list.length + ' ' + T('live project(s) loaded from the engine', 'مشروع من المحرك الحقيقي'), 'ok');
+      }).catch(function () {});
+    }
+  }
+
+  return { BASE: BASE, req: req, ensureToken: ensureToken, syncProjects: syncProjects, fetchProject: fetchProject, createProject: createProject, build: build, chat: chat, deploy: deploy, install: install, builderView: builderView };
+})();
+
+document.addEventListener('DOMContentLoaded', function () { setTimeout(function () { try { Live.install(); } catch (e) { console.error(e); } }, 0); });
