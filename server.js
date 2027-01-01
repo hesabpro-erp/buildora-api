@@ -79,6 +79,17 @@ app.get('/api/health', async (req, res) => {
   } catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
 });
 
+app.post('/api/providers/:name/test', async (req, res) => {
+  try {
+    const out = await ai.testProvider(req.params.name);
+    res.json(out);
+  } catch (e) {
+    res.status(e.code === 'NOT_CONFIGURED' ? 404 : 502).json({
+      ok: false, provider: req.params.name, error: String(e.message || e),
+    });
+  }
+});
+
 /* ---------------- projects ---------------- */
 async function projectRow(userId, projectId) {
   const { rows } = await q('SELECT * FROM projects WHERE id = $1 AND user_id = $2', [projectId, userId]);
