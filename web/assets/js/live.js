@@ -236,6 +236,10 @@ window.Live = (function () {
       var a = e.target.closest && e.target.closest('a[href^="#/app"]');
       if (a) syncProjects().catch(function () {});
     }, true);
+    // the app may have rendered before this file loaded: re-render builder routes
+    if (location.hash.indexOf('/build') > -1) {
+      setTimeout(function () { window.dispatchEvent(new HashChangeEvent('hashchange')); }, 60);
+    }
     if (Store.state && Store.state.session) {
       syncProjects().then(function (list) {
         if (list.length) UI.toast(list.length + ' ' + T('live project(s) loaded from the engine', 'مشروع من المحرك الحقيقي'), 'ok');
