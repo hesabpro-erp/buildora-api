@@ -195,7 +195,7 @@ async function runBuild(projectId, userId) {
             }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
             json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
           });
-          const body = gen.stripFences(out.text);
+          const body = gen.unwrapFile(out.text);
           if (body && body.length > 40) {
             files[item.path] = body;
             written = true;
