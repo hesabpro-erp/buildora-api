@@ -9,6 +9,7 @@ const gen = require('./lib/gen');
 const imagesLib = require('./lib/images');
 const sites = require('./lib/sites');
 const adminui = require('./lib/adminui');
+const checkoutLib = require('./lib/checkout');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -420,6 +421,10 @@ async function runBuild(projectId, userId) {
       // the admin panel is ours, not the model's, so it always talks to the live API
       files['admin/index.html'] = adminui.adminHtml(p, tables);
       files['admin/admin.js'] = adminui.adminJs();
+      // stores get the engine checkout, so placing an order cannot depend on the model's page
+      if (/order/i.test(tables.join(',') || '') || p.type === 'store') {
+        files['checkout.html'] = checkoutLib.checkoutHtml(p, tables);
+      }
       // every page gets the runtime, even if the model forgot the script tag
       for (const p2 of Object.keys(files)) {
         if (!/\.html$/i.test(p2)) continue;
