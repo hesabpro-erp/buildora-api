@@ -39,7 +39,9 @@ const baseUrl = (req) => {
 };
 
 function slugify(s) {
-  return String(s || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project';
+  const ascii = String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  // Arabic (and other non-latin) names slugify to nothing: fall back to a stable id-based slug
+  return ascii || ('site-' + crypto.randomBytes(3).toString('hex'));
 }
 
 /* ---------------- auth ---------------- */
