@@ -167,7 +167,11 @@ window.Live = (function () {
         '<div style="border-top:1px solid var(--border);padding:10px 14px;max-height:38%;overflow:auto">' +
           '<h4 style="font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin-bottom:8px">' + T('Files', 'الملفات') + '</h4>' +
           '<div data-files></div><pre class="mono" data-fileview style="display:none;white-space:pre-wrap;font-size:11px;margin-top:8px;max-height:220px;overflow:auto"></pre></div>' +
-        '<div class="prev-stage" style="flex:1;min-height:200px"><iframe class="prev-frame" data-frame title="' + T('Preview', 'معاينة') + '" style="width:100%;height:100%;border:0;background:#fff"></iframe></div>' +
+        '<div class="prev-stage" style="flex:1;min-height:200px;position:relative">' +
+          '<iframe class="prev-frame" data-frame title="' + T('Preview', 'معاينة') + '" style="width:100%;height:100%;border:0;background:#fff"></iframe>' +
+          '<div data-prevnote style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:20px;background:rgba(11,18,32,.94);color:#a9b6d0;font-size:13px;line-height:1.6"></div>' +
+          '<a data-open2 class="btn btn--outline btn--xs" target="_blank" rel="noopener" style="position:absolute;top:10px;inset-inline-end:10px">' + T('Open in new tab', 'افتح في تاب جديد') + '</a>' +
+        '</div>' +
       '</div></div>';
 
     var html = AppShell.render({ active: '/app/projects', flush: true, title: p.name, crumb: T('Builder', 'البناء'), content: '<div class="ws">' + bar + body + '</div>' });
@@ -178,12 +182,71 @@ window.Live = (function () {
       var statusEl = root.querySelector('[data-status]'), stateEl = root.querySelector('[data-state]');
       var frame = root.querySelector('[data-frame]'), filesEl = root.querySelector('[data-files]');
       var fileView = root.querySelector('[data-fileview]'), openBtn = root.querySelector('[data-open]');
+      var prevNote = root.querySelector('[data-prevnote]'), openBtn2 = root.querySelector('[data-open2]');
       var ta = root.querySelector('[data-prompt]'), sendBtn = root.querySelector('[data-send]');
       var data = { messages: [], files: {}, log: [], status: p.apiStatus || 'draft', previewUrl: p.previewUrl };
       var timer = null;
 
-      function setPreview() {
-        if (data.previewUrl) { frame.src = data.previewUrl; openBtn.href = data.previewUrl; }
+      /* The preview pane must never depend on the API being free at that moment,
+         and it must not reload itself on every poll. It is loaded once per
+         finished build, with a health-check style probe first, backoff retries,
+         and an explicit "the engine is busy building" note instead of the
+         browser's own timeout page. */
+      var previewLoadedFor = null;
+      function note(text, showRetry) {
+        if (!prevNote) return;
+        prevNote.style.display = 'grid';
+        prevNote.innerHTML = '<div><p style="margin:0 0 10px">' + esc(text) + '</p>' +
+          (showRetry ? '<button class="btn btn--outline btn--xs" data-prevretry>' + T('Retry', 'حاول تاني') + '</button>' : '') + '</div>';
+        var b = prevNote.querySelector('[data-prevretry]');
+        if (b) b.addEventListener('click', function () { loadPreview(0); });
+      }
+      function hideNote() { if (prevNote) prevNote.style.display = 'none'; }
+
+      function loadPreview(attempt) {
+        var url = data.previewUrl;
+        if (!url) return;
+        attempt = attempt || 0;
+        note(attempt
+          ? T('The engine is busy building. Retrying the preview…', 'المحرك مشغول بالبناء. بحاول أفتح المعاينة تاني…')
+          : T('Loading the preview…', 'بفتح المعاينة…'));
+        var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        var to = ctrl ? setTimeout(function () { ctrl.abort(); }, 10000) : null;
+        fetch(url, { cache: 'no-store', mode: 'no-cors', signal: ctrl ? ctrl.signal : undefined })
+          .then(function () {
+            if (to) clearTimeout(to);
+            hideNote();
+            previewLoading = false;
+            previewLoadedFor = url;
+            frame.src = url + (url.indexOf('?') > -1 ? '&' : '?') + 'v=' + Date.now();
+          })
+          .catch(function () {
+            if (to) clearTimeout(to);
+            if (attempt >= 4) {
+              previewLoading = false;
+              note(T('The preview is not loading right now. Open it in a new tab, or press retry.',
+                     'المعاينة مش بتحمّل دلوقتي. افتحها في تاب جديد أو دوس حاول تاني.'), true);
+              return;
+            }
+            var wait = [2000, 4000, 8000, 12000][attempt] || 12000;
+            note(T('The engine is busy building. Retrying the preview in ' + Math.round(wait / 1000) + 's…',
+                   'المحرك مشغول بالبناء. بحاول أفتح المعاينة تاني بعد ' + Math.round(wait / 1000) + ' ثانية…'));
+            setTimeout(function () { loadPreview(attempt + 1); }, wait);
+          });
+      }
+
+      var previewLoading = false;
+      var lastStatus = data.status;
+      function setPreview(force) {
+        if (!data.previewUrl) return;
+        openBtn.href = data.previewUrl;
+        if (openBtn2) openBtn2.href = data.previewUrl;
+        var finished = lastStatus !== 'ready' && data.status === 'ready';
+        lastStatus = data.status;
+        if (previewLoading && !force) return;
+        if (!force && !finished && previewLoadedFor === data.previewUrl) return;
+        previewLoading = true;
+        loadPreview(0);
       }
       function paintLog() {
         logEl.innerHTML = (data.log || []).map(function (l) {

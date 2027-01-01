@@ -334,6 +334,8 @@ async function runBuild(projectId, userId) {
       if (!written) {
         await logLine(projectId, 'warn', `${item.path} could not be written (${lastErr}).`);
       }
+      // hand the loop back between files so previews and health checks stay responsive
+      await new Promise((r) => setImmediate(r));
     }
     const parsed = { files: Object.entries(files).map(([path, content]) => ({ path, content })) };
     const out = { provider: planOut.provider, model: planOut.model };
@@ -347,6 +349,7 @@ async function runBuild(projectId, userId) {
       await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
                ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
         [projectId, f, files[f]]);
+      await new Promise((r) => setImmediate(r));
     }
     await logLine(projectId, 'ok', `Wrote ${Object.keys(files).length} files: ${Object.keys(files).join(', ')}`);
     if (rejected.length) await logLine(projectId, 'warn', `Rejected ${rejected.length} file(s): ${rejected.map(r => `${r.path} (${r.reason})`).join(', ')}`);
@@ -362,6 +365,7 @@ async function runBuild(projectId, userId) {
     await q('INSERT INTO messages (project_id, role, content, provider, model) VALUES ($1,$2,$3,$4,$5)',
       [projectId, 'assistant',
         `Built ${Object.keys(files).length} files with ${out.provider}:${out.model}. Preview is live.`, out.provider, out.model]);
+    cachePreview(projectId, files);
     await logLine(projectId, 'ok', `Build complete in ${((Date.now() - started) / 1000).toFixed(1)}s. ${credits} credits.`);
     const nextSteps = await generateSuggestions(projectId, userId);
     if (nextSteps.length) await logLine(projectId, 'ok', 'Next steps ready: ' + nextSteps.map((i) => i.title).join(', '));
@@ -431,6 +435,7 @@ async function runChat(projectId, userId, text) {
     const snapshot = all.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
     await q('INSERT INTO versions (project_id, label, files) VALUES ($1,$2,$3)',
       [projectId, `Edit · ${String(text).slice(0, 60)}`, JSON.stringify(snapshot)]);
+    cachePreview(projectId, snapshot);
     await q(`UPDATE projects SET status='ready', provider=$2, model=$3, updated_at=now() WHERE id=$1`,
       [projectId, out.provider, out.model]);
     await logLine(projectId, 'ok', `Changed ${Object.keys(changed).length} file(s) with ${out.provider}:${out.model}.`);
@@ -465,6 +470,7 @@ app.put('/api/projects/:id/files', auth, async (req, res) => {
   await q(`INSERT INTO files (project_id, path, content) VALUES ($1,$2,$3)
            ON CONFLICT (project_id, path) DO UPDATE SET content=EXCLUDED.content, updated_at=now()`,
     [p.id, safe, content]);
+  dropPreview(p.id);
   await q('UPDATE projects SET updated_at=now() WHERE id=$1', [p.id]);
   res.json({ saved: true, path: safe, bytes: Buffer.byteLength(content) });
 });
@@ -488,6 +494,7 @@ app.post('/api/projects/:id/versions/:vid/restore', auth, async (req, res) => {
   }
   await q('INSERT INTO versions (project_id, label, files) VALUES ($1,$2,$3)',
     [p.id, `Restored version ${req.params.vid}`, JSON.stringify(files)]);
+  cachePreview(p.id, files);
   res.json({ restored: true, files: Object.keys(files) });
 });
 
@@ -518,6 +525,32 @@ app.get('/api/projects/:id/deployments', auth, async (req, res) => {
   const { rows } = await q('SELECT id, env, status, url, log, created_at FROM deployments WHERE project_id=$1 ORDER BY created_at DESC', [p.id]);
   res.json({ deployments: rows });
 });
+
+/* ---------------- preview snapshot cache ----------------
+   A preview must never wait on a database query while a build is writing.
+   Each finished build leaves its file map in memory, and reads are served from
+   that snapshot. The DB is only touched on a cold read or after an edit. */
+const previewCache = new Map(); // projectId -> { files, at }
+const PREVIEW_CACHE_MAX = 80;
+
+function cachePreview(projectId, files) {
+  previewCache.delete(projectId);
+  previewCache.set(projectId, { files: files || {}, at: Date.now() });
+  while (previewCache.size > PREVIEW_CACHE_MAX) {
+    const oldest = previewCache.keys().next().value;
+    previewCache.delete(oldest);
+  }
+}
+function dropPreview(projectId) { previewCache.delete(projectId); }
+
+async function previewFiles(projectId) {
+  const hit = previewCache.get(projectId);
+  if (hit) return hit.files;
+  const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [projectId]);
+  const files = rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {});
+  if (rows.length) cachePreview(projectId, files);
+  return files;
+}
 
 /* ---------------- serving generated sites ---------------- */
 const MIME = {
@@ -604,9 +637,9 @@ async function previewStatus(res, projectId) {
 
 app.get('/preview/:id/*', async (req, res, next) => {
   try {
-    const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [req.params.id]);
-    if (!rows.length) return await previewStatus(res, req.params.id);
-    sendGenerated(res, rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {}), req.params[0]);
+    const files = await previewFiles(req.params.id);
+    if (!Object.keys(files).length) return await previewStatus(res, req.params.id);
+    sendGenerated(res, files, req.params[0]);
   } catch (e) { next(e); }
 });
 app.get('/preview/:id', (req, res) => res.redirect(`/preview/${req.params.id}/`));
