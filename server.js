@@ -102,7 +102,7 @@ app.get('/api/health', async (req, res) => {
       providers,
       models: ai.candidates('codegen').map(c => `${c.prov.name}:${c.model}`),
       repair: lastRepair,
-      engine: 'v3 fixed design system',
+      engine: 'v4 provider errors named',
     });
   } catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
 });
