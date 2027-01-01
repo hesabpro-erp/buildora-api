@@ -44,6 +44,30 @@ function slugify(s) {
   return ascii || ('site-' + crypto.randomBytes(3).toString('hex'));
 }
 
+
+/* Files written before the JSON-envelope fix are stored wrapped as
+   {"file": "...", "content": "..."}. Unwrap them once at boot so old
+   projects render too. Idempotent: a clean file is left untouched. */
+let lastRepair = { checked: 0, repaired: 0, at: null };
+async function repairStoredFiles() {
+  try {
+    const { rows } = await q("SELECT project_id, path, content FROM files WHERE content LIKE '{%'");
+    let repaired = 0;
+    for (const r of rows) {
+      const fixed = gen.unwrapFile(r.content);
+      if (fixed && fixed !== r.content && fixed.trim().length > 40) {
+        await q('UPDATE files SET content = $3, updated_at = now() WHERE project_id = $1 AND path = $2',
+          [r.project_id, r.path, fixed]);
+        repaired++;
+      }
+    }
+    lastRepair = { checked: rows.length, repaired, at: new Date().toISOString() };
+    if (rows.length) console.log(`[repair] checked ${rows.length} candidate files, unwrapped ${repaired}`);
+  } catch (e) {
+    console.error('[repair] failed', e.message);
+  }
+}
+
 /* ---------------- auth ---------------- */
 async function auth(req, res, next) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.headers['x-buildora-token'];
@@ -77,6 +101,7 @@ app.get('/api/health', async (req, res) => {
       time: nowIso(),
       providers,
       models: ai.candidates('codegen').map(c => `${c.prov.name}:${c.model}`),
+      repair: lastRepair,
     });
   } catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
 });
@@ -449,6 +474,7 @@ app.use((err, req, res, next) => {
 });
 
 const port = Number(process.env.PORT || 8080);
-init().then((k) => {
+init().then(async (k) => {
+  await repairStoredFiles();
   app.listen(port, () => console.log(`buildora-api listening on ${port} (db=${k})`));
 }).catch((e) => { console.error('db init failed', e); process.exit(1); });
