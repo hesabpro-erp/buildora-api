@@ -6,11 +6,39 @@ window.Live = (function () {
   var TKEY = 'buildora.live.token';
   var SKEY = 'buildora.live.synced';
   function T(en, ar) { return (window.T ? window.T(en, ar) : en); }
+  var netHook = null;
+  document.addEventListener('buildora:netretry', function (ev) { if (netHook) netHook('retry', ev.detail || {}); });
+  document.addEventListener('buildora:netrestart', function (ev) { if (netHook) netHook('restart', ev.detail || {}); });
   function token() { try { return localStorage.getItem(TKEY) || ''; } catch (e) { return ''; } }
   function setToken(t) { try { localStorage.setItem(TKEY, t); } catch (e) {} }
 
-  async function req(path, opts) {
-    opts = opts || {};
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  /* A dropped connection (a redeploy restarting the service, a phone losing
+     signal) is not an error the user caused. Retry it, say so in the log, and
+     only then report what happened. */
+  function isNetErr(e) {
+    return !!e && (e.name === 'TypeError' || /failed to fetch|network ?error|load failed|fetch failed|networkerror/i.test(String(e.message || '')));
+  }
+  function notifyRetry(attempt, max) {
+    try { document.dispatchEvent(new CustomEvent('buildora:netretry', { detail: { attempt: attempt, max: max } })); } catch (e) {}
+  }
+  function notifyRestart(alive) {
+    try { document.dispatchEvent(new CustomEvent('buildora:netrestart', { detail: { alive: !!alive } })); } catch (e) {}
+  }
+  async function probeHealth(timeoutMs) {
+    try {
+      var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 6000) : null;
+      var r = await fetch(BASE + '/api/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+      if (timer) clearTimeout(timer);
+      if (!r.ok) return false;
+      var j = await r.json();
+      return !!(j && j.ok);
+    } catch (e) { return false; }
+  }
+
+  async function reqOnce(path, opts) {
     var headers = { 'content-type': 'application/json' };
     if (token()) headers.authorization = 'Bearer ' + token();
     var res = await fetch(BASE + path, {
@@ -27,6 +55,34 @@ window.Live = (function () {
       throw err;
     }
     return data;
+  }
+
+  async function req(path, opts) {
+    opts = opts || {};
+    var method = opts.method || 'GET';
+    // only retry a call that is safe to repeat: reads, and the edit/build calls
+    var repeatable = opts.retry === true || method === 'GET' || /\/(chat|build|deploy|suggest)$/.test(path);
+    var max = repeatable ? 3 : 1;
+    var last = null;
+    for (var attempt = 1; attempt <= max; attempt++) {
+      try { return await reqOnce(path, opts); }
+      catch (e) {
+        last = e;
+        if (!isNetErr(e)) throw e;
+        if (attempt < max) { notifyRetry(attempt, max); await sleep(attempt === 1 ? 900 : 2200); continue; }
+      }
+    }
+    // out of retries: find out whether the engine is there at all
+    var alive = await probeHealth(7000);
+    notifyRestart(alive);
+    var err = new Error(alive
+      ? T('The engine restarted while that request was in flight and it is back now. Nothing was saved. Send it again and it will go through.',
+          'المحرك اتعاد تشغيله وأنت بتبعت، ورجع شغال دلوقتي. مفيش حاجة اتسجلت. ابعت تاني وهتعدي.')
+      : T('The engine is unreachable right now, so that change was not applied. Check the connection and send it again.',
+          'المحرك مش متاح دلوقتي، فالتعديل مأخدش. اتأكد من النت وابعته تاني.'));
+    err.code = alive ? 'ENGINE_RESTARTED' : 'ENGINE_UNREACHABLE';
+    err.cause = last;
+    throw err;
   }
 
   async function ensureToken() {
@@ -220,18 +276,58 @@ window.Live = (function () {
       })
         .catch(function (e) { logEl.innerHTML = '<div class="log__line"><span class="log__tag log__tag--err">error</span><span>' + esc(e.message) + '</span></div>'; });
 
-      function send() {
-        var text = ta.value.trim();
+      function addLog(level, text) {
+        data.log.push({ t: new Date().toISOString(), level: level, text: text });
+        paintLog();
+      }
+      netHook = function (kind, d) {
+        if (kind === 'retry') {
+          addLog('warn', T('Connection dropped. Retrying (' + d.attempt + '/' + (d.max - 1) + ')…',
+                           'الاتصال قطع. بحاول تاني (' + d.attempt + '/' + (d.max - 1) + ')…'));
+          stateEl.textContent = T('reconnecting…', 'بيرجع يتصل…');
+        } else if (kind === 'restart' && !d.alive) {
+          addLog('warn', T('The engine is not answering. Waiting for it to come back…', 'المحرك مش بيرد. مستني يرجع…'));
+        }
+      };
+      function send(textOverride, isResume) {
+        var explicit = typeof textOverride === 'string';
+        var text = (explicit ? textOverride : ta.value).trim();
         if (!text) return;
-        ta.value = ''; sendBtn.disabled = true;
-        data.messages.push({ role: 'user', content: text }); paintChat();
+        if (!explicit) { ta.value = ''; data.messages.push({ role: 'user', content: text }); paintChat(); }
+        sendBtn.disabled = true;
         var ready = Object.keys(data.files || {}).length > 0;
         var call = ready
           ? chat(id, text)
           : req('/api/projects/' + id + '/chat', { method: 'POST', body: { text: text } })
-              .catch(function () { return build(id); });
+              .catch(function (e) { if (isNetErr(e)) throw e; return build(id); });
         call.then(function () { data.status = ready ? 'thinking' : 'building'; paintStatus(); poll(); })
-          .catch(function (e) { UI.toast(e.message, 'err'); data.messages.push({ role: 'assistant', content: T('That did not go through: ', 'الطلب متمش: ') + e.message }); paintChat(); sendBtn.disabled = false; });
+          .catch(function (e) {
+            // The engine restarted under us: say so, then resume the same edit once it answers.
+            if ((e.code === 'ENGINE_RESTARTED' || e.code === 'ENGINE_UNREACHABLE') && !isResume) {
+              data.messages.push({ role: 'assistant', content: e.message });
+              paintChat();
+              addLog('warn', T('The engine restarted mid-edit. Holding the edit and resuming when it is back.',
+                               'المحرك اتعاد تشغيله وسط التعديل. محتفظ بالتعديل وهكمّل لما يرجع.'));
+              var tries = 0;
+              (function waitAndResume() {
+                probeHealth(6000).then(function (ok) {
+                  if (ok) { addLog('ok', T('Engine is back. Resuming the edit.', 'المحرك رجع. بكمّل التعديل.')); send(text, true); return; }
+                  tries++;
+                  if (tries > 10) {
+                    addLog('err', T('The engine did not come back. Your edit was not applied; press Send to try again.',
+                                    'المحرك مرجعش. التعديل مأخدش؛ دوس ابعت تجرب تاني.'));
+                    sendBtn.disabled = false;
+                    return;
+                  }
+                  setTimeout(waitAndResume, 3000);
+                });
+              })();
+              return;
+            }
+            UI.toast(e.message, 'err');
+            data.messages.push({ role: 'assistant', content: T('That did not go through: ', 'الطلب متمش: ') + e.message });
+            paintChat(); sendBtn.disabled = false;
+          });
       }
       sendBtn.addEventListener('click', send);
       ta.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
