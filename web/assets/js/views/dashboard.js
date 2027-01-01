@@ -216,12 +216,19 @@
           var prompt = form.prompt.value.trim();
           if (name.length < 2) { form.name.closest('.field').classList.add('has-error'); UI.toast(T('Name the project first', 'اكتب اسم المشروع الأول'), 'err'); return; }
           form.name.closest('.field').classList.remove('has-error');
-          var tpl = DATA.TEMPLATES.filter(function (t) { return t.id === form.template.value; })[0];
-          var p = Store.createProject({
-            name: name, type: selected, framework: form.framework.value, lang: form.lang.value,
-            prompt: prompt || 'A ' + selected + ' project called ' + name, template: tpl ? tpl.id : null
+          var submit = form.querySelector('[type="submit"]');
+          var label = submit ? submit.innerHTML : '';
+          if (submit) { submit.disabled = true; submit.innerHTML = '<span class="spin"></span>' + T('Creating', 'جاري الإنشاء'); }
+          // The project is created on the engine, so its builder is always the live one.
+          Live.createProject({
+            name: name, type: selected, lang: form.lang.value,
+            brief: prompt || 'A ' + selected + ' project called ' + name
+          }).then(function (created) {
+            Router.go('/app/projects/' + created.id + '/build');
+          }).catch(function (err) {
+            if (submit) { submit.disabled = false; submit.innerHTML = label; }
+            UI.toast(T('The engine could not create the project: ', 'المحرك مش قادر ينشئ المشروع: ') + err.message, 'err');
           });
-          Router.go('/app/projects/' + p.id + '/build');
         });
       },
       title: 'Create project — Buildora AI'

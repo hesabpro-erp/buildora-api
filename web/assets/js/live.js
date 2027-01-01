@@ -85,7 +85,7 @@ window.Live = (function () {
     var id = (ctx && ctx.params && ctx.params.id) || (ctx && ctx.id);
     var p = Store.project(id);
     if (!p) { location.hash = '#/app/projects'; return { html: '<div class="p-6"></div>' }; }
-    if (!p.live) { return window.__builderOriginal(ctx); }
+    if (!p.live) return sampleView(p, esc, icon);
 
     var tabs = [['build', 'Build', 'البناء', 'wand'], ['code', 'Code', 'الكود', 'code']];
     var bar = '<div class="ws-bar"><a class="icon-btn" href="#/app/projects/' + id + '" title="' + T('Project overview', 'نظرة المشروع') + '">' + icon('arrowLeft') + '</a>' +
@@ -194,11 +194,10 @@ window.Live = (function () {
         ta.value = ''; sendBtn.disabled = true;
         data.messages.push({ role: 'user', content: text }); paintChat();
         var ready = Object.keys(data.files || {}).length > 0;
-        var call = ready ? chat(id, text) : (function () {
-          return req('/api/projects/' + id + '/chat', { method: 'POST', body: { text: text } }).catch(function () {
-            return req('/api/projects/' + id + '/build', { method: 'POST' });
-          });
-        })();
+        var call = ready
+          ? chat(id, text)
+          : req('/api/projects/' + id + '/chat', { method: 'POST', body: { text: text } })
+              .catch(function () { return build(id); });
         call.then(function () { data.status = ready ? 'thinking' : 'building'; paintStatus(); poll(); })
           .catch(function (e) { UI.toast(e.message, 'err'); data.messages.push({ role: 'assistant', content: T('That did not go through: ', 'الطلب متمش: ') + e.message }); paintChat(); sendBtn.disabled = false; });
       }
@@ -226,11 +225,45 @@ window.Live = (function () {
     return out;
   }
 
+  /* Demo projects that were never created on the engine. They are labelled as
+     samples and offer a real action; no scripted assistant ever answers here. */
+  function sampleView(p, esc, icon) {
+    var html = AppShell.render({
+      active: '/app/projects', title: p.name + ' — ' + T('Sample', 'نموذج'),
+      content: '<div class="wrap sec" style="max-width:720px">' +
+        '<span class="badge badge--warn">' + T('Sample project', 'مشروع نموذجي') + '</span>' +
+        '<h1 class="h2" style="margin-top:12px">' + esc(p.name) + '</h1>' +
+        '<p class="muted">' + T('This came from the demo data, not from the engine. It has no real files and no real build. Build it for real and it becomes a live project with a real preview and a real deploy.',
+          'ده من بيانات الديمو، مش من المحرك. مفيش ملفات حقيقية ولا بناء حقيقي. ابنيه بجد وهيبقى مشروع حقيقي بمعاينة ونشر.') + '</p>' +
+        (p.prompt ? '<div class="plan-box" style="margin-top:16px"><h4>' + T('Its brief', 'الوصف') + '</h4><p class="tiny muted">' + esc(p.prompt) + '</p></div>' : '') +
+        '<div class="row gap-3" style="margin-top:20px"><button class="btn btn--gold" data-realize>' + icon('wand') + T('Build a real version with the engine', 'ابني نسخة حقيقية بالمحرك') + '</button>' +
+        '<a class="btn btn--outline" href="#/app/projects">' + T('Back to projects', 'رجوع للمشاريع') + '</a></div></div>'
+    });
+    var out = { html: html, title: p.name + ' — ' + T('Sample', 'نموذج') };
+    out.mount = function (root) {
+      AppShell.mount(root);
+      var b = root.querySelector('[data-realize]');
+      if (!b) return;
+      b.addEventListener('click', function () {
+        b.disabled = true;
+        b.innerHTML = '<span class="spin"></span>' + T('Creating on the engine', 'جاري الإنشاء على المحرك');
+        Live.createProject({
+          name: p.name, type: p.type || 'website', lang: p.lang || 'en',
+          brief: p.prompt || ('A ' + (p.type || 'website') + ' project called ' + p.name)
+        }).then(function (created) {
+          Router.go('/app/projects/' + created.id + '/build');
+        }).catch(function (err) {
+          b.disabled = false;
+          b.innerHTML = T('Try again', 'جرّب تاني');
+          UI.toast(T('The engine could not create it: ', 'المحرك مش قادر ينشئه: ') + err.message, 'err');
+        });
+      });
+    };
+    return out;
+  }
+
   function install() {
-    if (window.Views && window.Views.builder && !window.__builderOriginal) {
-      window.__builderOriginal = window.Views.builder;
-      window.Views.builder = builderView;
-    }
+    if (window.Views) window.Views.builder = builderView;
     // refresh live projects on every workspace visit
     document.addEventListener('click', function (e) {
       var a = e.target.closest && e.target.closest('a[href^="#/app"]');

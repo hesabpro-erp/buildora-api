@@ -35,9 +35,17 @@
           var t = DATA.TEMPLATES.filter(function (x) { return x.id === b.getAttribute('data-use-tpl'); })[0];
           if (!Store.state.session) { Router.go('/login?next=' + encodeURIComponent('/templates')); UI.toast(T('Sign in to clone a template', 'سجّل دخول عشان تنسخ قالب'), 'err'); return; }
           var typeMap = { store: 'store', website: 'website', booking: 'booking', saas: 'saas', crm: 'crm', erp: 'erp', education: 'saas', portfolio: 'website', marketplace: 'store', mobile: 'mobile' };
-          var p = Store.createProject({ name: I18N.bi(t.name), type: typeMap[t.cat] || 'website', framework: t.stack.split(' ')[0], prompt: 'Cloned from template ' + t.name.en, template: t.id, status: 'draft' });
-          UI.toast(T('Template cloned', 'تم نسخ القالب'), 'ok');
-          Router.go('/app/projects/' + p.id + '/build');
+          b.disabled = true;
+          Live.createProject({
+            name: I18N.bi(t.name), type: typeMap[t.cat] || 'website', lang: (Store.state.settings && Store.state.settings.lang) || 'en',
+            brief: 'Build a ' + (typeMap[t.cat] || 'website') + ' in the style of the ' + t.name.en + ' template: ' + t.stack + '.'
+          }).then(function (p) {
+            UI.toast(T('Project created on the engine', 'المشروع اتعمل على المحرك'), 'ok');
+            Router.go('/app/projects/' + p.id + '/build');
+          }).catch(function (err) {
+            b.disabled = false;
+            UI.toast(T('The engine could not create the project: ', 'المحرك مش قادر ينشئ المشروع: ') + err.message, 'err');
+          });
         });
       });
     };
