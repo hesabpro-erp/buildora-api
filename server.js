@@ -164,34 +164,54 @@ async function runBuild(projectId, userId) {
     if (!p) return;
     await q(`UPDATE projects SET status='building', error=NULL, build_log='[]'::jsonb WHERE id=$1`, [projectId]);
     await logLine(projectId, 'info', `Brief received (${p.type}, ${p.lang}). Building a real project with a live model.`);
-    const prompt = gen.buildPrompt({ brief: p.brief, type: p.type, name: p.name, lang: p.lang });
-    await logLine(projectId, 'info', 'Routing to the strongest available model...');
-    const out = await ai.generate({
-      task: 'codegen',
-      system: gen.systemPrompt(p.lang),
-      prompt,
-      json: true,
-      maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768),
-      temperature: 0.65,
+    await logLine(projectId, 'info', 'Planning the file list...');
+    const planOut = await ai.generate({
+      task: 'codegen', system: gen.systemPrompt(p.lang),
+      prompt: gen.planPrompt({ brief: p.brief, type: p.type, name: p.name, lang: p.lang }),
+      json: true, maxTokens: 2000, temperature: 0.3,
     });
-    await logLine(projectId, 'ok', `Model ${out.provider}:${out.model} answered in ${(out.latencyMs / 1000).toFixed(1)}s.`);
-    let parsed;
-    try { parsed = gen.parseJson(out.text); }
+    let manifest;
+    try { manifest = gen.normalizeManifest(gen.parseJson(planOut.text)); }
     catch (e) {
-      await logLine(projectId, 'warn', 'The first answer was not valid JSON. Retrying once with a smaller project.');
-      const retry = await ai.generate({
-        task: 'codegen', system: gen.systemPrompt(p.lang),
-        prompt: prompt + '\n\nIMPORTANT: the previous answer was cut off or malformed. Return at most 4 files, total under 20000 characters, and make sure the JSON closes properly.',
-        json: true, maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768), temperature: 0.4,
-      }).catch((err) => { throw err; });
-      try { parsed = gen.parseJson(retry.text); out.provider = retry.provider; out.model = retry.model; await logLine(projectId, 'ok', `Retry answered with ${retry.provider}:${retry.model}.`); }
-      catch (e2) {
-        await logLine(projectId, 'err', 'The model returned something that was not valid JSON twice. Nothing was saved.');
-        await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_model_json']);
-        return;
+      await logLine(projectId, 'err', 'The planner returned invalid JSON, so no files were written: ' + String(e.message).slice(0, 160));
+      await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_plan_json']);
+      return;
+    }
+    await logLine(projectId, 'ok', `Plan: ${manifest.map(m => m.path).join(', ')} (${planOut.provider}:${planOut.model})`);
+
+    const files = {};
+    const allPaths = manifest.map(m => m.path);
+    for (const item of manifest) {
+      await logLine(projectId, 'info', `Writing ${item.path}...`);
+      let written = false;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2 && !written; attempt++) {
+        try {
+          const out = await ai.generate({
+            task: 'codegen', system: gen.systemPrompt(p.lang),
+            prompt: gen.filePrompt({
+              brief: p.brief, name: p.name, lang: p.lang, path: item.path,
+              purpose: item.purpose, allPaths, project: {},
+            }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
+            json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
+          });
+          const body = gen.stripFences(out.text);
+          if (body && body.length > 40) {
+            files[item.path] = body;
+            written = true;
+            await logLine(projectId, 'ok', `${item.path} written (${body.length} chars, ${out.provider}:${out.model}).`);
+          } else {
+            lastErr = 'empty answer';
+          }
+        } catch (err) { lastErr = String(err.message || err); }
+      }
+      if (!written) {
+        await logLine(projectId, 'warn', `${item.path} could not be written (${lastErr}).`);
       }
     }
-    const { files, rejected } = gen.validateFiles(parsed.files);
+    const parsed = { files: Object.entries(files).map(([path, content]) => ({ path, content })) };
+    const out = { provider: planOut.provider, model: planOut.model };
+    const { rejected } = gen.validateFiles(parsed.files);
     if (!files['index.html']) {
       await logLine(projectId, 'err', 'The model did not return an index.html. Build rejected, nothing saved.');
       await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'no_index_html']);
