@@ -320,7 +320,16 @@ async function runBuild(projectId, userId) {
           } else {
             lastErr = 'empty answer';
           }
-        } catch (err) { lastErr = String(err.message || err); }
+        } catch (err) {
+          lastErr = String(err.message || err);
+          // one log line per provider that was tried, so the reason is visible
+          const tries = Array.isArray(err.attempts) ? err.attempts : [];
+          for (const a of tries) {
+            if (a.skipped) continue;
+            await logLine(projectId, 'warn', `${item.path}: ${a.provider}:${a.model} failed (${a.kind || 'error'}) ${String(a.error || '').slice(0, 140)}`);
+          }
+          if (!tries.length) await logLine(projectId, 'warn', `${item.path}: attempt failed: ${lastErr.slice(0, 160)}`);
+        }
       }
       if (!written) {
         await logLine(projectId, 'warn', `${item.path} could not be written (${lastErr}).`);
