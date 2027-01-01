@@ -15,3 +15,4 @@ comes out, and it is served at a real preview URL.
 Models go through one router (`lib/ai.js`) over several free-tier providers (`lib/providers.js`).
 Keys are environment variables only. If every provider fails the API reports a real failure and
 never claims a build that did not happen. Generated sites are served with a CSP sandbox + nosniff.
+
