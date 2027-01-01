@@ -158,9 +158,18 @@ async function runBuild(projectId, userId) {
     let parsed;
     try { parsed = gen.parseJson(out.text); }
     catch (e) {
-      await logLine(projectId, 'err', 'The model returned something that was not valid JSON. Nothing was saved.');
-      await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_model_json']);
-      return;
+      await logLine(projectId, 'warn', 'The first answer was not valid JSON. Retrying once with a smaller project.');
+      const retry = await ai.generate({
+        task: 'codegen', system: gen.systemPrompt(p.lang),
+        prompt: prompt + '\n\nIMPORTANT: the previous answer was cut off or malformed. Return at most 4 files, total under 20000 characters, and make sure the JSON closes properly.',
+        json: true, maxTokens: Number(process.env.GEN_MAX_TOKENS || 32768), temperature: 0.4,
+      }).catch((err) => { throw err; });
+      try { parsed = gen.parseJson(retry.text); out.provider = retry.provider; out.model = retry.model; await logLine(projectId, 'ok', `Retry answered with ${retry.provider}:${retry.model}.`); }
+      catch (e2) {
+        await logLine(projectId, 'err', 'The model returned something that was not valid JSON twice. Nothing was saved.');
+        await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_model_json']);
+        return;
+      }
     }
     const { files, rejected } = gen.validateFiles(parsed.files);
     if (!files['index.html']) {
