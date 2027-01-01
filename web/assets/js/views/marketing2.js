@@ -41,6 +41,7 @@
             brief: 'Build a ' + (typeMap[t.cat] || 'website') + ' in the style of the ' + t.name.en + ' template: ' + t.stack + '.'
           }).then(function (p) {
             UI.toast(T('Project created on the engine', 'المشروع اتعمل على المحرك'), 'ok');
+            Live.build(p.id).catch(function () {});
             Router.go('/app/projects/' + p.id + '/build');
           }).catch(function (err) {
             b.disabled = false;

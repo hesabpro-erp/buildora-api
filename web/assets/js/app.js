@@ -67,9 +67,18 @@ window.App = (function () {
         if (!tpl) return;
         if (!Store.state.session) { UI.toast(T('Sign in to clone a template', 'سجّل دخول عشان تنسخ قالب'), 'err'); Router.go('/login?next=' + encodeURIComponent('/templates')); return; }
         var map = { store: 'store', website: 'website', booking: 'booking', saas: 'saas', crm: 'crm', erp: 'erp', education: 'saas', portfolio: 'website', marketplace: 'store', mobile: 'mobile' };
-        var p2 = Store.createProject({ name: I18N.bi(tpl.name), type: map[tpl.cat] || 'website', framework: tpl.stack.split(' ')[0], prompt: 'Cloned from template ' + tpl.name.en, template: tpl.id });
-        UI.toast(T('Template cloned into a new project', 'القالب اتنسخ لمشروع جديد'), 'ok');
-        Router.go('/app/projects/' + p2.id + '/build');
+        // Clone on the engine and start the real build, so the project never sits empty.
+        window.Live.createProject({
+          name: I18N.bi(tpl.name), type: map[tpl.cat] || 'website',
+          lang: (Store.state.settings && Store.state.settings.lang) || 'en',
+          brief: 'Build a ' + (map[tpl.cat] || 'website') + ' project in the style of the ' + tpl.name.en + ' template: ' + tpl.stack + '.'
+        }).then(function (p2) {
+          UI.toast(T('Template cloned into a new project', 'القالب اتنسخ لمشروع جديد'), 'ok');
+          window.Live.build(p2.id).catch(function () {});
+          Router.go('/app/projects/' + p2.id + '/build');
+        }).catch(function (err) {
+          UI.toast(T('The engine could not create the project: ', 'المحرك مش قادر ينشئ المشروع: ') + err.message, 'err');
+        });
         return;
       }
       if (e.target.closest('.scrim')) {

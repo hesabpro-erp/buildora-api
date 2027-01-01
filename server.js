@@ -150,6 +150,13 @@ app.post('/api/projects', auth, async (req, res) => {
     );
     await q('INSERT INTO messages (project_id, role, content) VALUES ($1,$2,$3)', [pid, 'user', String(brief).slice(0, 8000)]);
     const p = await projectRow(req.userId, pid);
+    // Start the real build on the server, so no client path can leave a project sitting empty.
+    if (req.body && req.body.autobuild === false) {
+      // caller asked to create without building (tests)
+    } else {
+      running.add(pid);
+      runBuild(pid, req.userId);
+    }
     res.status(201).json({ project: projectOut(p, req) });
   } catch (e) { res.status(500).json({ error: 'create_failed', detail: String(e.message || e) }); }
 });
@@ -446,10 +453,60 @@ function sendGenerated(res, files, rawPath) {
   res.send(content);
 }
 
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function statusPage(title, headline, detail, lines, refreshSec) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}</title>
+${refreshSec ? `<meta http-equiv="refresh" content="${refreshSec}">` : ''}
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b1220;color:#e8eefc;
+font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;padding:28px}
+.card{max-width:560px;width:100%;background:#121b2e;border:1px solid #24314d;border-radius:14px;padding:26px 26px 22px}
+h1{font-size:19px;margin:0 0 8px}
+p{margin:0 0 12px;color:#a9b6d0}
+ul{margin:0;padding-left:18px;color:#8fa0bf;font-size:13px}
+li{margin:2px 0}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#f0b429;margin-right:8px;vertical-align:1px}
+.dot.ok{background:#3fb950}.dot.err{background:#f85149}
+</style></head><body><div class="card">
+<h1><span class="dot ${detail && detail.tone ? detail.tone : ''}"></span>${esc(headline)}</h1>
+<p>${esc(detail && detail.text ? detail.text : '')}</p>
+${lines && lines.length ? `<ul>${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+</div></body></html>`;
+}
+
+async function previewStatus(res, projectId) {
+  const { rows } = await q('SELECT name, status, error, created_at, build_log FROM projects WHERE id=$1', [projectId]);
+  if (!rows.length) {
+    return res.status(404).type('html').send(statusPage('Project not found', 'Project not found',
+      { text: 'There is no project with this id on this engine.', tone: 'err' }, [], 0));
+  }
+  const p = rows[0];
+  const secs = Math.max(0, Math.round((Date.now() - new Date(p.created_at).getTime()) / 1000));
+  const mins = secs < 90 ? `${secs} seconds` : `${Math.round(secs / 60)} minutes`;
+  const log = (p.build_log || []).slice(-6).map((l) => `${l.level === 'err' ? 'error: ' : ''}${l.text}`);
+  if (p.status === 'building' || p.status === 'thinking') {
+    return res.status(200).type('html').send(statusPage('Building ' + p.name, 'Building this project now',
+      { text: `The model is writing the files. Started ${mins} ago. This page refreshes itself every 4 seconds.` }, log, 4));
+  }
+  if (p.status === 'failed') {
+    return res.status(200).type('html').send(statusPage('Build failed ' + p.name, 'The build failed',
+      { text: p.error ? `Reason: ${p.error}` : 'The build stopped before it wrote any files.', tone: 'err' }, log, 0));
+  }
+  return res.status(200).type('html').send(statusPage('No files yet ' + p.name, 'This project has no files yet',
+    { text: `Status is "${p.status}". Open the project in the builder and the build starts immediately; a real build takes 2 to 6 minutes.` }, log, 0));
+}
+
 app.get('/preview/:id/*', async (req, res, next) => {
   try {
     const { rows } = await q('SELECT path, content FROM files WHERE project_id=$1', [req.params.id]);
-    if (!rows.length) return res.status(404).type('text/plain').send('This project has no files yet.');
+    if (!rows.length) return await previewStatus(res, req.params.id);
     sendGenerated(res, rows.reduce((a, r) => { a[r.path] = r.content; return a; }, {}), req.params[0]);
   } catch (e) { next(e); }
 });

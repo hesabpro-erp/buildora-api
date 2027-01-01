@@ -185,7 +185,19 @@ window.Live = (function () {
       }
 
       apply({ project: { status: p.apiStatus, log: p.apiLog || [], provider: p.provider, model: p.model }, files: p.apiFiles || {} });
-      fetchProject(id).then(function (d) { apply(d); if (d.project.status === 'building' || d.project.status === 'thinking') poll(); })
+      fetchProject(id).then(function (d) {
+        apply(d);
+        var nfiles = Object.keys(d.files || {}).length;
+        if (d.project.status === 'building' || d.project.status === 'thinking') { poll(); return; }
+        // An empty project must never sit there doing nothing: start the real build now.
+        if (nfiles === 0 && d.project.status !== 'failed') {
+          data.status = 'building'; paintStatus();
+          logEl.innerHTML = '<div class="log__line"><span class="log__tag log__tag--info">info</span><span>' +
+            esc(T('No files yet, starting the real build now.', 'مفيش ملفات لسه، بيبدأ البناء الحقيقي دلوقتي.')) + '</span></div>';
+          build(id).catch(function () {});
+          poll();
+        }
+      })
         .catch(function (e) { logEl.innerHTML = '<div class="log__line"><span class="log__tag log__tag--err">error</span><span>' + esc(e.message) + '</span></div>'; });
 
       function send() {
