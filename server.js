@@ -35,7 +35,9 @@ const nowIso = () => new Date().toISOString();
 /* The API's own public base. PUBLIC_BASE_URL is what other services use, but it
    has been mistyped before, so keep only a clean http(s) origin from it. */
 function apiBase() {
-  const raw = String(process.env.PUBLIC_BASE_URL || '').trim();
+  // Render sets RENDER_EXTERNAL_URL to this service's own address, which is the
+  // only value that cannot be stale.
+  const raw = String(process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_BASE_URL || '').trim();
   const m = raw.match(/https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?/);
   let base = m ? m[0] : 'https://buildora-api-hubk.onrender.com';
   if (!/^https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?$/.test(base)) base = 'https://buildora-api-hubk.onrender.com';
