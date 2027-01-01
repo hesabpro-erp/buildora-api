@@ -31,6 +31,16 @@ app.use((req, res, next) => {
 
 const id = (p) => `${p}_${crypto.randomBytes(8).toString('hex')}`;
 const nowIso = () => new Date().toISOString();
+/* The API's own public base. PUBLIC_BASE_URL is what other services use, but it
+   has been mistyped before, so keep only a clean http(s) origin from it. */
+function apiBase() {
+  const raw = String(process.env.PUBLIC_BASE_URL || '').trim();
+  const m = raw.match(/https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?/);
+  let base = m ? m[0] : 'https://buildora-api-hubk.onrender.com';
+  if (!/^https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?$/.test(base)) base = 'https://buildora-api-hubk.onrender.com';
+  return base.replace(/\/+$/, '');
+}
+
 const baseUrl = (req) => {
   if (req) {
     const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
@@ -403,7 +413,7 @@ async function runBuild(projectId, userId) {
         catch (e) { await logLine(projectId, 'warn', 'Could not store the table list: ' + String(e.message || e).slice(0, 100)); }
       }
       adminInfo = await sites.ensureAdmin(projectId);
-      files['assets/buildora-data.js'] = sites.runtimeSource(projectId, baseUrl(null));
+      files['assets/buildora-data.js'] = sites.runtimeSource(projectId, apiBase());
       // every page gets the runtime, even if the model forgot the script tag
       for (const p2 of Object.keys(files)) {
         if (!/\.html$/i.test(p2)) continue;
