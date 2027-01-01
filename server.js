@@ -281,19 +281,23 @@ async function runBuild(projectId, userId) {
       const wants = Array.isArray(planObj.images) ? planObj.images.filter(w => w && w.query).slice(0, 6) : [];
       if (wants.length) {
         await logLine(projectId, 'info', 'Finding real photos for: ' + wants.map(w => w.query).join(' · '));
+        const reasons = [];
         const got = await Promise.all(wants.map(async (w, i) => {
-          const list = await imagesLib.search(w.query, 2);
+          const found = await imagesLib.search(w.query, 4);
+          const list = found.results || [];
+          if (!list.length) { reasons.push(`${w.query}: ${found.error || 'no results'}`); return null; }
           for (const cand of list) {
             try {
-              const d = await imagesLib.download(cand.url, 900 * 1024);
+              const d = await imagesLib.download(cand.thumb || cand.url, 1400 * 1024);
               const slug = String(w.name || w.query).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || ('photo-' + (i + 1));
+              if (photos.some((x) => x && x.path === 'assets/img/' + slug + '.' + d.ext)) continue;
               return {
                 path: 'assets/img/' + slug + '.' + d.ext, mime: d.mime, bytes: d.bytes,
                 use: w.use || '', label: w.name || w.query,
                 credit: { title: cand.title, creator: cand.creator, license: cand.license,
                           licenseUrl: cand.licenseUrl, landing: cand.landing, source: cand.source },
               };
-            } catch (e) { continue; }
+            } catch (e) { reasons.push(`${w.query}: ${String(e.message || e).slice(0, 80)}`); continue; }
           }
           return null;
         }));
@@ -304,7 +308,7 @@ async function runBuild(projectId, userId) {
             [projectId, ph.path, ph.mime, ph.bytes, JSON.stringify(ph.credit)]);
           await logLine(projectId, 'ok', `Photo ${ph.path} — ${ph.credit.title} by ${ph.credit.creator} (${ph.credit.license}, ${ph.credit.source}).`);
         }
-        if (!photos.length) await logLine(projectId, 'warn', 'No reusable photo came back, so the pages use designed graphics instead.');
+        if (!photos.length) await logLine(projectId, 'warn', 'No reusable photo came back (' + reasons.slice(0, 4).join(' | ') + '), so the pages use designed graphics instead.');
       }
     } catch (e) {
       await logLine(projectId, 'warn', 'Photo search failed: ' + String(e.message || e).slice(0, 140));
