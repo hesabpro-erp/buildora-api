@@ -102,6 +102,7 @@ app.get('/api/health', async (req, res) => {
       providers,
       models: ai.candidates('codegen').map(c => `${c.prov.name}:${c.model}`),
       repair: lastRepair,
+      engine: 'v2 design+schema+admin',
     });
   } catch (e) { res.status(500).json({ ok: false, error: String(e.message || e) }); }
 });
@@ -200,16 +201,38 @@ async function runBuild(projectId, userId) {
     const planOut = await ai.generate({
       task: 'codegen', system: gen.systemPrompt(p.lang),
       prompt: gen.planPrompt({ brief: p.brief, type: p.type, name: p.name, lang: p.lang }),
-      json: true, maxTokens: 2000, temperature: 0.3,
+      json: true, maxTokens: 3000, temperature: 0.3,
     });
-    let manifest;
-    try { manifest = gen.normalizeManifest(gen.parseJson(planOut.text)); }
+    let manifest, planObj = {};
+    try { planObj = gen.parseJson(planOut.text); manifest = gen.normalizeManifest(planObj); }
     catch (e) {
       await logLine(projectId, 'err', 'The planner returned invalid JSON, so no files were written: ' + String(e.message).slice(0, 160));
       await q(`UPDATE projects SET status='failed', error=$2 WHERE id=$1`, [projectId, 'invalid_plan_json']);
       return;
     }
+    const design = planObj.design || null;
+    const schema = planObj.schema || null;
+    const questions = Array.isArray(planObj.questions) ? planObj.questions.slice(0, 3) : [];
+    const ideas = Array.isArray(planObj.ideas) ? planObj.ideas.slice(0, 4) : [];
     await logLine(projectId, 'ok', `Plan: ${manifest.map(m => m.path).join(', ')} (${planOut.provider}:${planOut.model})`);
+    if (design && design.palette) {
+      await logLine(projectId, 'info', 'Design: ' + (design.direction || 'custom') + ' · ' +
+        Object.entries(design.palette).map(([k, v]) => `${k} ${v}`).join(' · '));
+    }
+    if (schema && Array.isArray(schema.tables) && schema.tables.length) {
+      await logLine(projectId, 'info', 'Schema: ' + schema.tables.map(t => t.name).join(', ') + ' with seed rows.');
+    }
+    if (questions.length || ideas.length) {
+      const note = [
+        questions.length ? (p.lang === 'ar' ? 'أسئلة قبل ما أكمل: ' : 'Questions I would ask: ') + questions.join(' · ') : '',
+        ideas.length ? (p.lang === 'ar' ? 'أفكار تضيف للمشروع: ' : 'Ideas worth adding: ') + ideas.join(' · ') : '',
+        (p.lang === 'ar' ? 'بنيت النسخة الأولى على أفضل تقدير، وأي تعديل تقوله أطبقه.' : 'I built the first version on the best reading of the brief; tell me any change and I apply it.'),
+      ].filter(Boolean).join('\n');
+      await q('INSERT INTO messages (project_id, role, content, provider, model) VALUES ($1,$2,$3,$4,$5)',
+        [projectId, 'assistant', note, planOut.provider, planOut.model]);
+      for (const qq of questions) await logLine(projectId, 'info', 'Question: ' + qq);
+      for (const ii of ideas) await logLine(projectId, 'info', 'Idea: ' + ii);
+    }
 
     const files = {};
     const allPaths = manifest.map(m => m.path);
@@ -223,7 +246,7 @@ async function runBuild(projectId, userId) {
             task: 'codegen', system: gen.systemPrompt(p.lang),
             prompt: gen.filePrompt({
               brief: p.brief, name: p.name, lang: p.lang, path: item.path,
-              purpose: item.purpose, allPaths, project: {},
+              purpose: item.purpose, allPaths, project: { type: p.type }, design, schema,
             }) + (attempt ? '\n\nThe previous answer was empty or too short. Write the complete file now.' : ''),
             json: false, maxTokens: Number(process.env.GEN_FILE_MAX_TOKENS || 16000), temperature: 0.5,
           });
