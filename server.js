@@ -398,7 +398,10 @@ async function runBuild(projectId, userId) {
     try {
       const schemaSql = files['db/schema.sql'] || '';
       const tables = sites.tablesFromSql(schemaSql);
-      if (tables.length) await q('UPDATE projects SET schema_tables=$2::jsonb WHERE id=$1', [projectId, JSON.stringify(tables)]);
+      if (tables.length) {
+        try { await q('UPDATE projects SET schema_tables=$2::jsonb WHERE id=$1', [projectId, JSON.stringify(tables)]); }
+        catch (e) { await logLine(projectId, 'warn', 'Could not store the table list: ' + String(e.message || e).slice(0, 100)); }
+      }
       adminInfo = await sites.ensureAdmin(projectId);
       files['assets/buildora-data.js'] = sites.runtimeSource(projectId, baseUrl(null));
       await logLine(projectId, 'ok', 'Live data API wired: tables ' + (tables.join(', ') || 'none detected') + '. Admin login ready.');
