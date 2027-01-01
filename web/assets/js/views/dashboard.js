@@ -224,6 +224,8 @@
             name: name, type: selected, lang: form.lang.value,
             brief: prompt || 'A ' + selected + ' project called ' + name
           }).then(function (created) {
+            // start the real build straight away, so the builder opens on work in progress
+            Live.build(created.id).catch(function () {});
             Router.go('/app/projects/' + created.id + '/build');
           }).catch(function (err) {
             if (submit) { submit.disabled = false; submit.innerHTML = label; }
